@@ -182,3 +182,47 @@ Remove the confusing Karabast match-versus-game choice while keeping HRI compati
 - Enforce `game` for new Karabast imports and prevent contradictory unit edits; remove confusing GUI/CLI controls and explain the BO1/BO3-independent game-count assumption.
 - Keep combined snapshots guarded against overlap and prevent comparison of game counts to match-level HRI benchmarks, with an actionable explanation and no unnecessary download.
 - Add migration, import, aggregation, GUI, CLI, and HRI regression tests; run the focused tests, full suite, and compilation.
+
+### ✓ Step 18: Filter current deck lists without extra retrieval confirmation
+Make the linked-deck viewer easier to use by allowing table filters and removing the redundant fetch confirmation.
+- Fetch a deck only after the user presses the retrieval button, without an additional confirmation prompt; retain the visible network/privacy disclosure.
+- Add searchable, multiselect filters to deck-list table columns and a clear-filters action; filters affect visible rows only.
+- Preserve full deck data and totals across filtering, retain filters through refresh, and clear stale rows when the link changes or loading fails.
+- Add GUI regression tests, update `README.md`, and run focused tests, the full suite, and compilation.
+
+### ✓ Step 19: Make deck card text readable
+Keep complete card rules text accessible in the deck-list viewer without squeezing it into a fixed-height table row.
+- Display a compact single-line text preview in the table and full wrapped text in a scrollable detail pane for the selected row.
+- Keep detail selection tied to the correct card through sorting, filtering, refreshes, and duplicate rows; clear stale details on invalidation.
+- Add GUI regression coverage and document selecting a row to read its complete card text.
+- Run focused deck-view tests, the full suite, and compilation.
+
+### ✓ Step 20: Scroll throughout the chart window
+Make wheel scrolling work when the pointer is over chart content or other parts of the chart-preview window, not only over its scrollbar.
+- Route wheel events from dynamically created chart widgets through their toplevel and use the chart window as a fallback scroll area.
+- Choose the most specific scroll target in the window under the pointer without relying on focus or scrolling a background window.
+- Preserve table scrolling and support vertical, Shift-horizontal, and Linux wheel events without double processing.
+- Add Tk regression coverage for chart descendants, window controls, redraws, window overlap, and existing table scrolling.
+- Run focused GUI tests, the full suite, and compilation.
+
+### ✓ Step 21: Use descriptions above live plots
+Display human-readable plot descriptions in the live chart gallery rather than raw PNG filenames.
+- Map all current chart filenames to accurate labels, including the game-share heatmap, and provide a readable fallback for unknown chart names.
+- Preserve internal chart keys, selection behavior, and PNG export filenames.
+- Add GUI regression coverage for gallery labels, fallback behavior, chart selection, and exports.
+- Run focused live-chart GUI tests, the full suite, and compilation.
+
+### ✓ Step 22: Filter snapshots from the plot window
+Make shared snapshot filtering accessible from the live chart window.
+- Reuse existing leader, base, aspect and matchup filters plus the existing clear action.
+- Parent filter dialogs to the window that opened them and reject stale selections.
+- Keep both windows synchronized and preserve existing filter persistence and chart refresh behavior.
+- Add GUI regression coverage, update `README.md`, and run focused tests, the full suite and compilation.
+
+### ✓ Step 23: Clarify and refresh HRI benchmarks
+Make HRI data acquisition understandable and accessible independently of snapshot compatibility.
+- Explain Holocron Rating Index and its weekly data; add a one-press, explicit online library refresh and HRI data-page link.
+- Make local file import discoverable with exact filenames; select newly imported data and clarify comparison prerequisites.
+- Reuse bounded validated downloads and transactional imports; do not contact the network at startup or imply Karabast game counts match HRI match counts.
+- Add GUI coverage for refresh, manual imports, errors, duplicate/concurrency handling, browser link, and comparison guards; update `README.md`.
+- Run focused GUI/HRI tests, the full suite, and compilation.

@@ -13,6 +13,7 @@ from tkinter import filedialog, messagebox, ttk
 import webbrowser
 
 from .analysis.meta import (
+    HRI_DATA_URL,
     compare_snapshot_to_hri,
     download_latest_hri_benchmark,
     import_hri_csv,
@@ -81,6 +82,22 @@ DEFAULT_CATALOG_COLUMNS = (
     "Catalog.Printings",
 )
 MAX_FILTER_VALUES_SHOWN = 500
+CHART_DESCRIPTIONS = {
+    "win_rate_by_leader.png": "Win Rate by Opponent Leader",
+    "win_rate_by_leader_aspect.png": "Win Rate by Opponent Leader Aspects",
+    "win_rate_by_deck_aspect.png": "Win Rate by Opponent Leader and Base Aspect",
+    "aspect_matchup_heatmap.png": "Opponent Game Share by Leader and Base Aspects",
+    "popularity_vs_winrate.png": "Opponent Leader Popularity vs. Win Rate",
+}
+
+
+def _chart_description(chart_name):
+    filename = Path(str(chart_name)).name
+    description = CHART_DESCRIPTIONS.get(filename)
+    if description:
+        return description
+    fallback = Path(filename).stem.replace("_", " ").replace("-", " ").title()
+    return fallback or "Unknown Chart"
 
 
 def _percentage(value):
@@ -178,10 +195,14 @@ class SWUAnalysisApp:
         self._selection_dialog_variables = {}
         self._scroll_targets = []
         self._wheel_tag = f"SWUAnalysisWheel{id(self)}"
+        self._wheel_bound_toplevels = set()
         self._sort_directions = {}
         self._poll_after_id = None
         self._last_batch_import_results = []
         self._chart_window = None
+        self._chart_filter_buttons = {}
+        self._chart_filter_vars = {}
+        self._chart_clear_filters_button = None
         self._chart_name_var = None
         self._chart_status_var = None
         self._chart_canvas = None
@@ -200,6 +221,11 @@ class SWUAnalysisApp:
         self._chart_rendering = False
         self._deck_window = None
         self._deck_request_version = 0
+        self._deck_cards = ()
+        self._deck_column_filters = {}
+        self._deck_item_indexes = {}
+        self._selected_deck_index = None
+        self._updating_deck_rows = False
 
         self.root.title("SWULab | Deck Analysis")
         self.root.geometry("1180x850")
@@ -312,18 +338,26 @@ class SWUAnalysisApp:
         self._scroll_targets.append((widget, target))
 
     def _bind_mousewheel(self):
-        self.root.bind_class(self._wheel_tag, "<MouseWheel>", self._on_mousewheel)
-        self.root.bind_class(self._wheel_tag, "<Shift-MouseWheel>", self._on_mousewheel)
-        self.root.bind_class(
-            self._wheel_tag, "<Button-4>", lambda event: self._scroll_at_pointer(event, -1)
-        )
-        self.root.bind_class(
-            self._wheel_tag, "<Button-5>", lambda event: self._scroll_at_pointer(event, 1)
-        )
+        for sequence, callback in self._wheel_event_handlers():
+            self.root.bind_class(self._wheel_tag, sequence, callback)
         self._add_wheel_bindtag(self.root)
+
+    def _wheel_event_handlers(self):
+        return (
+            ("<MouseWheel>", self._on_mousewheel),
+            ("<Shift-MouseWheel>", self._on_mousewheel),
+            ("<Button-4>", lambda event: self._scroll_at_pointer(event, -1)),
+            ("<Button-5>", lambda event: self._scroll_at_pointer(event, 1)),
+        )
 
     def _add_wheel_bindtag(self, widget):
         try:
+            toplevel = widget.winfo_toplevel()
+            toplevel_tag = str(toplevel)
+            if toplevel_tag not in self._wheel_bound_toplevels:
+                for sequence, callback in self._wheel_event_handlers():
+                    self.root.bind_class(toplevel_tag, sequence, callback)
+                self._wheel_bound_toplevels.add(toplevel_tag)
             tags = widget.bindtags()
             if self._wheel_tag not in tags:
                 widget.bindtags((self._wheel_tag, *tags))
@@ -332,11 +366,17 @@ class SWUAnalysisApp:
         except tk.TclError:
             return
 
-    def _scroll_target_at(self, x_root, y_root):
+    def _scroll_target_at(self, x_root, y_root, toplevel=None):
         matches = []
+        toplevel_tag = str(toplevel) if toplevel is not None else None
         for hit_widget, target in self._scroll_targets:
             try:
                 if not hit_widget.winfo_exists() or not hit_widget.winfo_ismapped():
+                    continue
+                if (
+                    toplevel_tag is not None
+                    and str(hit_widget.winfo_toplevel()) != toplevel_tag
+                ):
                     continue
                 left, top = hit_widget.winfo_rootx(), hit_widget.winfo_rooty()
                 right, bottom = left + hit_widget.winfo_width(), top + hit_widget.winfo_height()
@@ -347,7 +387,13 @@ class SWUAnalysisApp:
         return min(matches, key=lambda match: match[0])[1] if matches else None
 
     def _scroll_at_pointer(self, event, direction, horizontal=False):
-        target = self._scroll_target_at(event.x_root, event.y_root)
+        try:
+            toplevel = event.widget.winfo_toplevel()
+        except (AttributeError, tk.TclError):
+            toplevel = None
+        target = self._scroll_target_at(
+            event.x_root, event.y_root, toplevel=toplevel
+        )
         if target is None:
             return None
         try:
@@ -738,11 +784,17 @@ class SWUAnalysisApp:
         ).pack(side="right", padx=(0, 6))
         ttk.Button(toolbar, text="Export CSV…", command=self.choose_analysis_export).pack(side="right")
 
-        self.filter_vars = {field: tk.StringVar(value=ALL_FILTERS) for field in ("leader", "base", "aspect")}
+        self.filter_vars = {
+            field: tk.StringVar(value=ALL_FILTERS)
+            for field in ("leader", "base", "aspect", "opponent")
+        }
         filters = ttk.Frame(personal_results_page, style="Panel.TFrame")
         filters.pack(fill="x", pady=(0, 7))
         self.filter_combos = {}
-        for field, label in (("leader", "Leader"), ("base", "Base"), ("aspect", "Aspect")):
+        for field, label in (
+            ("leader", "Leader"), ("base", "Base"), ("aspect", "Aspect"),
+            ("opponent", "Opponent"),
+        ):
             ttk.Label(filters, text=f"{label} filter", style="Panel.TLabel").pack(side="left", padx=(0, 4))
             button = ttk.Button(
                 filters,
@@ -807,7 +859,7 @@ class SWUAnalysisApp:
             page,
             text=(
                 "Compare the selected personal snapshot with a saved HRI tournament dataset. "
-                "Latest-data retrieval is optional and only runs after you request it and confirm."
+                "The HRI Data Library can refresh data separately; comparison still requires compatible match-level results."
             ),
             style="Panel.TLabel",
             wraplength=980,
@@ -912,11 +964,49 @@ class SWUAnalysisApp:
         tab = self.hri_tab
         tab.columnconfigure(0, weight=1)
         tab.rowconfigure(1, weight=1)
+        source_frame = self._panel(tab, "HRI  •  HOLOCRON RATING INDEX")
+        source_frame.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        self.hri_intro_label = ttk.Label(
+            source_frame,
+            text=(
+                "HRI (Holocron Rating Index) publishes weekly tournament benchmark files. "
+                "Download the latest set into the local library, "
+                "or import files you downloaded yourself; refresh never compares data automatically."
+            ),
+            style="Panel.TLabel",
+            wraplength=980,
+        )
+        self.hri_intro_label.pack(anchor="w", pady=(0, 5))
+        source_actions = ttk.Frame(source_frame, style="Panel.TFrame")
+        source_actions.pack(fill="x")
+        self.hri_refresh_button = ttk.Button(
+            source_actions,
+            text="Download latest weekly data",
+            style="Accent.TButton",
+            command=self.refresh_hri_library,
+        )
+        self.hri_refresh_button.pack(side="left", padx=(0, 6))
+        self.hri_open_data_button = ttk.Button(
+            source_actions,
+            text="Open HRI data page",
+            command=self.open_hri_data_page,
+        )
+        self.hri_open_data_button.pack(side="left")
+        ttk.Label(
+            source_frame,
+            text=(
+                "Pressing Download contacts hri.gg and imports its validated weekly files as a separate benchmark. "
+                "No request is made at startup."
+            ),
+            style="Panel.TLabel",
+            wraplength=980,
+        ).pack(anchor="w", pady=(5, 0))
+
         benchmark_frame = self._panel(tab, "01  AVAILABLE HRI TOURNAMENT BENCHMARKS  •  OPTIONAL")
-        benchmark_frame.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        benchmark_frame.grid(row=1, column=0, sticky="nsew", pady=(0, 8))
         ttk.Label(
             benchmark_frame,
-            text="Saved HRI files are listed here. Select one to make its periods available in the selected snapshot's comparison page; local file setup is optional.",
+            text="Saved benchmarks are listed here. Select one to make its periods available on the selected snapshot's comparison page.",
             style="Panel.TLabel", wraplength=980,
         ).pack(anchor="w", pady=(0, 5))
         ttk.Button(benchmark_frame, text="Refresh saved benchmarks", command=self.refresh_benchmarks).pack(anchor="e", pady=(0, 4))
@@ -931,11 +1021,22 @@ class SWUAnalysisApp:
         self.benchmark_tree.bind("<<TreeviewSelect>>", self._on_benchmark_selected)
 
         import_frame = self._panel(tab, "02  OPTIONAL SETUP  •  ADD A LOCAL HRI WEEKLY DUMP")
-        import_frame.grid(row=1, column=0, sticky="ew")
+        import_frame.grid(row=2, column=0, sticky="ew")
+        self.hri_file_instructions_label = ttk.Label(
+            import_frame,
+            text=(
+                "To import manually, open the HRI data page and download files from one weekly version. "
+                "Required: archetype_matchup_pair_stats.csv. Optional reference files: archetype_cards.csv, "
+                "metas.csv, and manifest.json. Choose the matchup file below, then select Import HRI files."
+            ),
+            style="Panel.TLabel",
+            wraplength=980,
+        )
+        self.hri_file_instructions_label.pack(anchor="w", pady=(0, 5))
         ttk.Label(
             import_frame,
-            text="Use this if you have saved HRI weekly files to import manually. To request the latest published files, use Compare with HRI on the selected snapshot page and confirm the download prompt.",
-            style="Panel.TLabel", wraplength=980,
+            text="Manual import is offline; it does not contact HRI.",
+            style="Panel.TLabel",
         ).pack(anchor="w", pady=(0, 5))
         form = ttk.Frame(import_frame, style="Panel.TFrame")
         self.hri_import_form = form
@@ -944,12 +1045,12 @@ class SWUAnalysisApp:
         self.hri_metas_path_var = tk.StringVar()
         self.hri_manifest_path_var = tk.StringVar()
         self.hri_population_var = tk.StringVar()
-        self._file_row(form, 0, "Matchups CSV (required)", self.hri_matchup_path_var,
-                       lambda: self._browse_csv(self.hri_matchup_path_var, "Select HRI archetype_matchup_pair_stats.csv"))
-        self._file_row(form, 1, "Cards reference (optional)", self.hri_cards_path_var,
-                       lambda: self._browse_csv(self.hri_cards_path_var, "Select HRI archetype_cards.csv"))
-        self._file_row(form, 2, "Metas reference (optional)", self.hri_metas_path_var,
-                       lambda: self._browse_csv(self.hri_metas_path_var, "Select HRI metas.csv"))
+        self._file_row(form, 0, "Matchups (required)", self.hri_matchup_path_var,
+                       lambda: self._browse_csv(self.hri_matchup_path_var, "Select archetype_matchup_pair_stats.csv"))
+        self._file_row(form, 1, "Cards (optional)", self.hri_cards_path_var,
+                       lambda: self._browse_csv(self.hri_cards_path_var, "Select archetype_cards.csv"))
+        self._file_row(form, 2, "Metas (optional)", self.hri_metas_path_var,
+                       lambda: self._browse_csv(self.hri_metas_path_var, "Select metas.csv"))
         self._file_row(form, 3, "Manifest (optional)", self.hri_manifest_path_var,
                        lambda: self._browse_json(self.hri_manifest_path_var))
         ttk.Label(form, text="Population note (optional scope description)", style="Panel.TLabel").grid(
@@ -961,22 +1062,32 @@ class SWUAnalysisApp:
         ).grid(row=4, column=2, sticky="e", padx=(8, 0), pady=3)
         ttk.Label(
             import_frame,
-            text="The weekly matchup file is required. Cards, metas, and manifest files provide matchup identities and provenance when included. HRI dump terms and metadata are retained for attribution.",
+            text="Cards, metas, and manifest files provide matchup identities and provenance when included. Attribution and source metadata are retained.",
             style="Panel.TLabel", wraplength=980,
         ).pack(anchor="w", pady=(5, 0))
         form.pack_forget()
         self.hri_setup_button = ttk.Button(
-            import_frame, text="Show optional HRI file-import fields", command=self._toggle_hri_setup
+            import_frame, text="Choose downloaded HRI files…", command=self._toggle_hri_setup
         )
         self.hri_setup_button.pack(anchor="w", pady=(5, 0))
 
     def _toggle_hri_setup(self):
         if self.hri_import_form.winfo_manager():
             self.hri_import_form.pack_forget()
-            self.hri_setup_button.configure(text="Show optional HRI file-import fields")
+            self.hri_setup_button.configure(text="Choose downloaded HRI files…")
         else:
             self.hri_import_form.pack(fill="x", pady=(5, 0))
-            self.hri_setup_button.configure(text="Hide optional HRI file-import fields")
+            self.hri_setup_button.configure(text="Hide HRI file-import fields")
+
+    def open_hri_data_page(self):
+        try:
+            if not webbrowser.open(HRI_DATA_URL):
+                raise OSError("No browser accepted the HRI data-page link")
+        except OSError as error:
+            self.status_var.set(f"Unable to open the HRI data page: {error}")
+            return False
+        self.status_var.set("Opened the HRI weekly data page in your browser.")
+        return True
 
     def _browse_json(self, variable):
         selected = filedialog.askopenfilename(
@@ -1588,11 +1699,13 @@ class SWUAnalysisApp:
             except tk.TclError:
                 pass
             self._poll_after_id = None
-        for sequence in ("<MouseWheel>", "<Shift-MouseWheel>", "<Button-4>", "<Button-5>"):
-            try:
-                self.root.unbind_class(self._wheel_tag, sequence)
-            except tk.TclError:
-                pass
+        for bindtag in (*self._wheel_bound_toplevels, self._wheel_tag):
+            for sequence in ("<MouseWheel>", "<Shift-MouseWheel>", "<Button-4>", "<Button-5>"):
+                try:
+                    self.root.unbind_class(bindtag, sequence)
+                except tk.TclError:
+                    pass
+        self._wheel_bound_toplevels.clear()
         self.close_chart_window()
         self.close_deck_window()
         try:
@@ -1731,7 +1844,7 @@ class SWUAnalysisApp:
             and isinstance(values, list)
             and values
         } if isinstance(saved_filters, dict) else {}
-        for field in ("leader", "base", "aspect"):
+        for field in ("leader", "base", "aspect", "opponent"):
             selected_values = self._analysis_filter_selections.get(field)
             self.filter_vars[field].set(
                 f"{len(selected_values)} selected" if selected_values else ALL_FILTERS
@@ -1747,6 +1860,10 @@ class SWUAnalysisApp:
             self._deck_window.lift()
             return True
         snapshot_id = self._selected_snapshot_id
+        self._deck_cards = ()
+        self._deck_column_filters = {}
+        self._deck_item_indexes = {}
+        self._selected_deck_index = None
         window = tk.Toplevel(self.root)
         self._deck_window = window
         window.title(f"Deck list • Snapshot {snapshot_id}")
@@ -1775,22 +1892,46 @@ class SWUAnalysisApp:
                    command=self.refresh_deck_online).pack(side="left")
         ttk.Button(controls, text="Open JSON or text…", command=self.choose_deck_file).pack(side="left", padx=6)
         ttk.Button(controls, text="Show link QR", command=self.show_deck_qr).pack(side="left")
+        ttk.Button(controls, text="Clear filters", command=self.clear_deck_filters).pack(side="right")
         self.deck_qr_label = ttk.Label(panel)
         self._deck_qr_photo = None
-        self.deck_status_var = tk.StringVar(value="Enter a link or open a deck export. No request is automatic.")
+        self.deck_status_var = tk.StringVar(
+            value="Enter a link or open a deck export. No request is automatic. "
+            "Right-click a column heading to filter; use Clear filters to reset."
+        )
         ttk.Label(panel, textvariable=self.deck_status_var, wraplength=950,
                   foreground=COLORS["gold"]).pack(anchor="w", pady=(0, 5))
         self.deck_info_var = tk.StringVar(value="")
         ttk.Label(panel, textvariable=self.deck_info_var, wraplength=950).pack(anchor="w")
         columns = ("section", "count", "name", "subtitle", "id", "type", "cost", "aspects", "resolution", "text")
-        headings = ("Section", "Count", "Card name", "Subtitle", "Source ID", "Type", "Cost", "Aspects", "Match", "Card text")
-        container, self.deck_tree = self._tree(panel, columns, headings, height=15, horizontal=True)
+        headings = ("Section", "Count", "Card name", "Subtitle", "Source ID", "Type", "Cost", "Aspects", "Match", "Text preview")
+        container, self.deck_tree = self._tree(panel, columns, headings, height=10, horizontal=True)
         self._bind_sorting(self.deck_tree, columns)
+        self.deck_tree.bind("<Button-3>", self._on_deck_right_click)
+        self.deck_tree.bind("<<TreeviewSelect>>", self._on_deck_selection_changed)
+        self.deck_tree.configure(selectmode="browse")
         for column, width in (("section", 100), ("count", 55), ("name", 170), ("subtitle", 160),
                               ("id", 95), ("type", 100), ("cost", 55), ("aspects", 130),
-                              ("resolution", 170), ("text", 350)):
+                              ("resolution", 170), ("text", 300)):
             self.deck_tree.column(column, width=width, minwidth=45, stretch=False)
         container.pack(fill="both", expand=True, pady=(5, 0))
+        self.deck_text_title_var = tk.StringVar(value="Select a row to read complete card text.")
+        ttk.Label(panel, textvariable=self.deck_text_title_var, style="Section.TLabel").pack(
+            anchor="w", pady=(8, 3)
+        )
+        text_frame = ttk.Frame(panel)
+        text_frame.pack(fill="x")
+        self.deck_text = tk.Text(
+            text_frame, height=5, wrap="word", state="disabled",
+            background=COLORS["tree"], foreground=COLORS["text"],
+            insertbackground=COLORS["text"], relief="flat", padx=8, pady=6,
+        )
+        text_scrollbar = ttk.Scrollbar(text_frame, orient="vertical", command=self.deck_text.yview)
+        self.deck_text.configure(yscrollcommand=text_scrollbar.set)
+        self.deck_text.pack(side="left", fill="both", expand=True)
+        text_scrollbar.pack(side="right", fill="y")
+        self._register_scroll_widget(self.deck_text, self.deck_text)
+        self._register_scroll_widget(text_scrollbar, self.deck_text)
         self.deck_link_var.trace_add("write", lambda *_: self._invalidate_deck_view())
         self._add_wheel_bindtag(window)
         return True
@@ -1798,7 +1939,10 @@ class SWUAnalysisApp:
     def _invalidate_deck_view(self):
         self._deck_request_version += 1
         if self._deck_window is not None:
-            self.deck_tree.delete(*self.deck_tree.get_children())
+            self._clear_deck_selection()
+            self._deck_cards = ()
+            self._render_deck_rows()
+            self._clear_deck_card_text()
             self.deck_info_var.set("")
             self.deck_qr_label.pack_forget()
             self._deck_qr_photo = None
@@ -1807,6 +1951,10 @@ class SWUAnalysisApp:
     def close_deck_window(self):
         self._deck_request_version += 1
         window, self._deck_window = self._deck_window, None
+        self._deck_cards = ()
+        self._deck_column_filters = {}
+        self._deck_item_indexes = {}
+        self._selected_deck_index = None
         if window is not None:
             try:
                 window.destroy()
@@ -1862,14 +2010,6 @@ class SWUAnalysisApp:
         except DecklistError as error:
             self.deck_status_var.set(str(error))
             return False
-        if not messagebox.askyesno(
-            "Retrieve current deck?",
-            "This sends the link in a QR image to api.swuapi.com, which requests the deck from its source. "
-            "Anyone with an unlisted link may be able to access it. Continue?",
-            parent=self._deck_window,
-        ):
-            self.deck_status_var.set("Retrieval canceled; no request was made.")
-            return False
         return self._start_deck_load(lambda: fetch_decklist(url), f"Retrieving {url}…")
 
     def choose_deck_file(self):
@@ -1911,17 +2051,15 @@ class SWUAnalysisApp:
         return self._start_background(label, action, completed, operation="deck-list")
 
     def _show_decklist(self, deck):
-        self.deck_tree.delete(*self.deck_tree.get_children())
+        self._clear_deck_selection()
+        self._deck_cards = tuple(deck.cards)
         totals = {section: 0 for section in SECTIONS}
         unresolved = 0
         for card in deck.cards:
             totals[card.section] += card.count
             if card.resolution in {"Ambiguous", "Not in local catalog"}:
                 unresolved += 1
-            self.deck_tree.insert("", "end", values=(
-                card.section, card.count, card.name or "Unknown", card.subtitle, card.card_id or "—",
-                card.card_type, card.cost, card.aspects, card.resolution, card.text,
-            ))
+        self._render_deck_rows()
         author = f" • {deck.author}" if deck.author else ""
         counts = "  •  ".join(f"{section}: {count}" for section, count in totals.items() if count)
         self.deck_info_var.set(f"{deck.name}{author}  |  {counts}")
@@ -1931,6 +2069,160 @@ class SWUAnalysisApp:
             "This is not a historical snapshot of the deck."
         )
         self.status_var.set("Deck list loaded; source cards and personal results remain separate.")
+
+    @staticmethod
+    def _deck_row_values(card):
+        return (
+            card.section,
+            card.count,
+            card.name or "Unknown",
+            card.subtitle or "—",
+            card.card_id or "—",
+            card.card_type or "—",
+            card.cost if card.cost is not None else "—",
+            card.aspects or "—",
+            card.resolution or "—",
+            SWUAnalysisApp._deck_text_preview(card.text),
+        )
+
+    @staticmethod
+    def _deck_text_preview(text, limit=120):
+        preview = " ".join(str(text or "").split())
+        if not preview:
+            return "No card text available"
+        return preview if len(preview) <= limit else f"{preview[:limit - 1].rstrip()}…"
+
+    def _render_deck_rows(self):
+        if self._deck_window is None:
+            return
+        columns = tuple(self.deck_tree.cget("columns"))
+        selected_items = self.deck_tree.selection()
+        if selected_items:
+            selected_index = self._deck_item_indexes.get(selected_items[0])
+            if selected_index is not None:
+                self._selected_deck_index = selected_index
+        selected_index = self._selected_deck_index
+        self._updating_deck_rows = True
+        try:
+            self.deck_tree.delete(*self.deck_tree.get_children())
+            self._deck_item_indexes.clear()
+            for index, card in enumerate(self._deck_cards):
+                values = self._deck_row_values(card)
+                if any(
+                    column in self._deck_column_filters
+                    and str(values[column_index]) not in self._deck_column_filters[column]
+                    for column_index, column in enumerate(columns)
+                ):
+                    continue
+                item = f"deck-card-{index}"
+                self.deck_tree.insert("", "end", iid=item, values=values)
+                self._deck_item_indexes[item] = index
+        finally:
+            self._updating_deck_rows = False
+        if selected_index in self._deck_item_indexes.values():
+            item = f"deck-card-{selected_index}"
+            self.deck_tree.selection_set(item)
+            self.deck_tree.focus(item)
+            self._show_deck_card_text(selected_index)
+        else:
+            self._selected_deck_index = None
+            self._clear_deck_card_text()
+
+    def _on_deck_selection_changed(self, _event=None):
+        if self._updating_deck_rows or self._deck_window is None:
+            return
+        selected = self.deck_tree.selection()
+        index = self._deck_item_indexes.get(selected[0]) if selected else None
+        self._selected_deck_index = index
+        if index is None:
+            self._clear_deck_card_text()
+        else:
+            self._show_deck_card_text(index)
+
+    def _clear_deck_selection(self):
+        self._selected_deck_index = None
+        if self._deck_window is None:
+            return
+        try:
+            selected = self.deck_tree.selection()
+            if selected:
+                self.deck_tree.selection_remove(*selected)
+        except tk.TclError:
+            pass
+
+    def _show_deck_card_text(self, index):
+        if not 0 <= index < len(self._deck_cards):
+            self._clear_deck_card_text()
+            return
+        card = self._deck_cards[index]
+        identity = card.name or "Unknown card"
+        if card.subtitle:
+            identity = f"{identity} | {card.subtitle}"
+        self.deck_text_title_var.set(f"{card.section}: {identity}")
+        text = str(card.text or "")
+        if not text.strip():
+            text = "No card text is available in the local catalog for this card."
+        self.deck_text.configure(state="normal")
+        self.deck_text.delete("1.0", "end")
+        self.deck_text.insert("1.0", text)
+        self.deck_text.configure(state="disabled")
+        self.deck_text.yview_moveto(0)
+
+    def _clear_deck_card_text(self):
+        if self._deck_window is None:
+            return
+        self.deck_text_title_var.set("Select a row to read complete card text.")
+        self.deck_text.configure(state="normal")
+        self.deck_text.delete("1.0", "end")
+        self.deck_text.configure(state="disabled")
+
+    def _open_deck_column_filter(self, column):
+        columns = tuple(self.deck_tree.cget("columns"))
+        if column not in columns:
+            return None
+        column_index = columns.index(column)
+        options = sorted(
+            {str(self._deck_row_values(card)[column_index]) for card in self._deck_cards},
+            key=str.casefold,
+        )
+        selected = self._deck_column_filters.get(column, tuple(options))
+        return self._open_selection_dialog(
+            f"Filter {self.deck_tree.heading(column, 'text')}",
+            options,
+            selected,
+            lambda values: self._apply_deck_column_filter(column, values),
+            allow_empty=True,
+        )
+
+    def _apply_deck_column_filter(self, column, values):
+        options = {
+            str(self._deck_row_values(card)[tuple(self.deck_tree.cget("columns")).index(column)])
+            for card in self._deck_cards
+        }
+        selected = tuple(sorted(set(values), key=str.casefold))
+        if set(selected) == options:
+            self._deck_column_filters.pop(column, None)
+        else:
+            self._deck_column_filters[column] = selected
+        self._render_deck_rows()
+
+    def _on_deck_right_click(self, event):
+        tree = event.widget
+        if tree.identify_region(event.x, event.y) != "heading":
+            return None
+        column_number = int(tree.identify_column(event.x).lstrip("#") or 0) - 1
+        columns = tuple(tree.cget("columns"))
+        if 0 <= column_number < len(columns):
+            self._open_deck_column_filter(columns[column_number])
+            return "break"
+        return None
+
+    def clear_deck_filters(self):
+        self._deck_column_filters.clear()
+        self._render_deck_rows()
+        if self._deck_cards:
+            self.deck_status_var.set("Cleared deck-list filters; showing all loaded cards.")
+        return True
 
     def open_snapshot_combination(self):
         snapshots = tuple(self._snapshots_by_id.values())
@@ -2067,8 +2359,6 @@ class SWUAnalysisApp:
                 filters[field] = selected
             elif (value := variable.get()) and value != ALL_FILTERS:
                 filters[field] = value
-        if self._analysis_filter_selections.get("opponent"):
-            filters["opponent"] = self._analysis_filter_selections["opponent"]
         return filters
 
     def _update_summary(self):
@@ -2121,18 +2411,10 @@ class SWUAnalysisApp:
             key=str.casefold,
         )
         self._set_filter_choices("aspect", aspects)
-        self._filter_choices["opponent"] = [
-            group.label for group in choices_result.opponent_frequency
-        ]
-        if self._analysis_filter_selections.get("opponent"):
-            valid_opponents = tuple(
-                value for value in self._analysis_filter_selections["opponent"]
-                if value in self._filter_choices["opponent"]
-            )
-            if valid_opponents:
-                self._analysis_filter_selections["opponent"] = valid_opponents
-            else:
-                self._analysis_filter_selections.pop("opponent", None)
+        self._set_filter_choices(
+            "opponent", [group.label for group in choices_result.opponent_frequency]
+        )
+        self._refresh_chart_filter_labels()
         self._render_breakdown()
         self._request_chart_preview()
 
@@ -2151,6 +2433,18 @@ class SWUAnalysisApp:
         else:
             current = self.filter_vars[field].get()
             self.filter_vars[field].set(current if current in choices else ALL_FILTERS)
+
+    def _refresh_chart_filter_labels(self):
+        labels = {
+            "leader": "Leader",
+            "base": "Base",
+            "aspect": "Aspect",
+            "opponent": "Opponent",
+        }
+        for field, variable in self._chart_filter_vars.items():
+            selected = self._analysis_filter_selections.get(field)
+            value = f"{len(selected)} selected" if selected else "All"
+            variable.set(f"{labels[field]}: {value}")
 
     def _on_filter_changed(self, _event=None):
         self._update_summary()
@@ -2283,17 +2577,33 @@ class SWUAnalysisApp:
         self._persist_gui_preferences()
         return True
 
-    def _open_analysis_filter(self, field):
+    def _analysis_filter_view_key(self):
+        return self._selected_snapshot_id, tuple(self._combined_snapshot_ids or ())
+
+    def _open_analysis_filter(self, field, parent=None):
         choices = self._filter_choices.get(field, ())
         selected = self._analysis_filter_selections.get(field)
         if not selected and field in self.filter_vars and self.filter_vars[field].get() != ALL_FILTERS:
             selected = (self.filter_vars[field].get(),)
+
+        view_key = self._analysis_filter_view_key()
+
+        def apply_filter(values):
+            if view_key != self._analysis_filter_view_key():
+                self.status_var.set(
+                    "Snapshot selection changed while the filter was open; reopen the filter."
+                )
+                return False
+            self._apply_analysis_filter(field, values)
+            return True
+
         return self._open_selection_dialog(
             f"Filter by {field.title()}",
             choices,
             selected or choices,
-            lambda values: self._apply_analysis_filter(field, values),
+            apply_filter,
             show_aspect_badges=field == "aspect",
+            parent=parent,
         )
 
     def _open_catalog_column_filter(self, key):
@@ -2344,15 +2654,19 @@ class SWUAnalysisApp:
             return "break"
         return None
 
-    def _open_selection_dialog(self, title, values, selected, on_apply, show_aspect_badges=False):
+    def _open_selection_dialog(
+        self, title, values, selected, on_apply, show_aspect_badges=False, allow_empty=False,
+        parent=None,
+    ):
         values = tuple(values)
         if not values:
             self.status_var.set("No values are available for this filter.")
             return None
-        window = tk.Toplevel(self.root)
+        owner = parent if parent is not None else self.root
+        window = tk.Toplevel(owner)
         self._selection_dialog_window = window
         window.title(title)
-        window.transient(self.root)
+        window.transient(owner)
         window.geometry("420x480")
         window.configure(bg=COLORS["background"])
         ttk.Label(
@@ -2446,15 +2760,17 @@ class SWUAnalysisApp:
 
         def apply():
             chosen = tuple(value for value in values if value in selected_values)
-            if not chosen:
+            if not chosen and not allow_empty:
                 self.status_var.set("Select at least one value before applying the filter.")
                 return
             try:
-                on_apply(chosen)
+                applied = on_apply(chosen)
             except Exception as error:
                 self.status_var.set(f"Unable to apply filter: {error}")
                 return
             window.destroy()
+            if applied is False:
+                return
 
         self._selection_dialog_variables = variables
         self._selection_dialog_badge_labels = badge_labels
@@ -2598,8 +2914,32 @@ class SWUAnalysisApp:
         ttk.Button(
             controls, text="Export all PNGs…", command=self.export_all_charts
         ).grid(row=0, column=3, padx=(4, 8), pady=5)
+        filter_row = ttk.Frame(controls, style="Panel.TFrame")
+        filter_row.grid(row=1, column=0, columnspan=4, sticky="ew", padx=8, pady=(0, 5))
+        ttk.Label(filter_row, text="Filters:", style="Panel.TLabel").pack(
+            side="left", padx=(0, 5)
+        )
+        self._chart_filter_buttons = {}
+        self._chart_filter_vars = {}
+        for field in ("leader", "base", "aspect", "opponent"):
+            variable = tk.StringVar()
+            self._chart_filter_vars[field] = variable
+            button = ttk.Button(
+                filter_row,
+                textvariable=variable,
+                command=lambda selected=field: self._open_analysis_filter(
+                    selected, parent=window
+                ),
+            )
+            button.pack(side="left", padx=(0, 5))
+            self._chart_filter_buttons[field] = button
+        self._chart_clear_filters_button = ttk.Button(
+            filter_row, text="Clear filters", command=self.clear_analysis_filters
+        )
+        self._chart_clear_filters_button.pack(side="right")
+        self._refresh_chart_filter_labels()
         display_row = ttk.Frame(controls, style="Panel.TFrame")
-        display_row.grid(row=1, column=0, columnspan=4, sticky="ew", padx=8, pady=(0, 7))
+        display_row.grid(row=2, column=0, columnspan=4, sticky="ew", padx=8, pady=(0, 7))
         ttk.Label(display_row, text="Display:", style="Panel.TLabel").pack(side="left", padx=(0, 5))
         self._chart_options_frame = ttk.Frame(display_row, style="Panel.TFrame")
         self._chart_options_frame.pack(side="left", fill="x", expand=True)
@@ -2645,6 +2985,7 @@ class SWUAnalysisApp:
         self._register_scroll_widget(self._chart_canvas, self._chart_canvas)
         self._register_scroll_widget(vertical, self._chart_canvas)
         self._register_scroll_widget(horizontal, self._chart_canvas)
+        self._register_scroll_widget(window, self._chart_canvas)
 
         self._chart_status_var = tk.StringVar(value="Preparing chart preview…")
         ttk.Label(
@@ -2671,6 +3012,9 @@ class SWUAnalysisApp:
         self._chart_combo = None
         self._chart_columns_combo = None
         self._chart_columns_var = None
+        self._chart_filter_buttons = {}
+        self._chart_filter_vars = {}
+        self._chart_clear_filters_button = None
         self._chart_name_var = None
         self._chart_status_var = None
         if window is not None:
@@ -2909,7 +3253,7 @@ class SWUAnalysisApp:
             card.grid(
                 row=index // columns, column=index % columns, sticky="nsew", padx=5, pady=5
             )
-            title = ttk.Label(card, text=name, style="Section.TLabel")
+            title = ttk.Label(card, text=_chart_description(name), style="Section.TLabel")
             title.pack(anchor="w", pady=(0, 4))
             image_data = self._chart_images.get(name)
             if not image_data:
@@ -3039,7 +3383,7 @@ class SWUAnalysisApp:
     def import_hri(self):
         path = self.hri_matchup_path_var.get().strip()
         if not path:
-            self.status_var.set("Select the HRI archetype_matchup_pair_stats.csv file first.")
+            self.status_var.set("Select archetype_matchup_pair_stats.csv first.")
             return False
         cards_path = self.hri_cards_path_var.get().strip() or None
         metas_path = self.hri_metas_path_var.get().strip() or None
@@ -3060,6 +3404,35 @@ class SWUAnalysisApp:
             "Validating and importing the selected HRI files offline…",
             action,
             self._on_hri_imported,
+        )
+
+    def refresh_hri_library(self):
+        def action():
+            return download_latest_hri_benchmark(database_path=self.analysis_database_path)
+
+        return self._start_background(
+            "Contacting hri.gg for its latest weekly files and importing a separate benchmark…",
+            action,
+            self._on_hri_library_refreshed,
+            operation="analysis",
+        )
+
+    def _on_hri_library_refreshed(self, result):
+        self._on_hri_imported(result)
+        snapshot = self._snapshots_by_id.get(self._selected_snapshot_id)
+        if snapshot is None:
+            guidance = "Select a compatible match-level snapshot and period to compare."
+        elif snapshot["source_name"] == KARABAST_SOURCE_NAME:
+            guidance = (
+                f"{KARABAST_GAME_UNIT_NOTICE} HRI provides match-level counts, so this snapshot cannot be compared."
+            )
+        elif snapshot["outcome_unit"] != "match":
+            guidance = "This snapshot's outcome unit is not established as match-level, so it cannot be compared."
+        else:
+            guidance = "Select an HRI period in Deck Snapshot to compare when the identities and format match."
+        self.status_var.set(
+            f"{self.status_var.get()}  •  HRI library refreshed; no comparison was run. "
+            f"{guidance}"
         )
 
     def poll_hri_for_selected_snapshot(self):
@@ -3152,6 +3525,11 @@ class SWUAnalysisApp:
         self._set_status_from_import(result, "Imported HRI benchmark")
         self.hri_details_var.set("\n".join(result.warnings))
         self.refresh_benchmarks()
+        item_id = str(result.benchmark_id)
+        if item_id in self.benchmark_tree.get_children(""):
+            self.benchmark_tree.selection_set(item_id)
+            self.benchmark_tree.focus(item_id)
+            self._on_benchmark_selected()
 
     def refresh_benchmarks(self):
         try:

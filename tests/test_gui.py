@@ -93,7 +93,7 @@ class SWUAnalysisGuiTests(unittest.TestCase):
         self.app.refresh_snapshots()
         self.app.select_snapshot(snapshot_id)
 
-    def test_deck_window_link_persistence_offline_import_and_consent(self):
+    def test_deck_window_link_persistence_offline_import_and_direct_refresh(self):
         self._write_personal_csv()
         result = import_karabast(
             self.personal_csv, "Example", database_path=self.analysis_path,
@@ -110,9 +110,6 @@ class SWUAnalysisGuiTests(unittest.TestCase):
         self.assertEqual(self.app._gui_preferences["deck_links"][str(result.snapshot_id)], url)
         persisted = json.loads(self.app.preferences_path.read_text(encoding="utf-8"))
         self.assertEqual(persisted["deck_links"][str(result.snapshot_id)], url)
-        with patch("swu.gui.messagebox.askyesno", return_value=False), patch("swu.gui.fetch_decklist") as fetch:
-            self.assertFalse(self.app.refresh_deck_online())
-            fetch.assert_not_called()
         export = self.directory / "deck.txt"
         export.write_text("Leader\n1 | Example Leader\nMainDeck\n3 | Example Unit\nSideboard\n1 | Other\n", encoding="utf-8")
         with patch("swu.gui.filedialog.askopenfilename", return_value=str(export)):
@@ -129,21 +126,191 @@ class SWUAnalysisGuiTests(unittest.TestCase):
         self.assertEqual(self.app.deck_link_var.get(), url)
 
         from swu.decklists import parse_json_deck
-        online_deck = parse_json_deck({"metadata": {"name": "Online"}, "deck": [{"id": "JTL_001", "count": 2}]})
-        with patch("swu.gui.messagebox.askyesno", return_value=True), patch(
+        online_deck = parse_json_deck({
+            "metadata": {"name": "Online"},
+            "deck": [{"id": "JTL_001", "count": 2}],
+            "sideboard": [{"id": "JTL_002", "count": 1}],
+        })
+        with patch("swu.gui.messagebox.askyesno") as confirmation, patch(
             "swu.gui.fetch_decklist", return_value=online_deck
         ) as fetch:
             self.assertTrue(self.app.refresh_deck_online())
             self._wait_for_idle()
             fetch.assert_called_once_with(url)
+            confirmation.assert_not_called()
         self.assertIn("Online", self.app.deck_info_var.get())
-        with patch("swu.gui.messagebox.askyesno", return_value=True), patch(
+        with patch("swu.gui.messagebox.askyesno") as confirmation, patch(
             "swu.gui.fetch_decklist", side_effect=ValueError("offline")
         ):
             self.assertTrue(self.app.refresh_deck_online())
             self._wait_for_idle()
+            confirmation.assert_not_called()
         self.assertEqual(self.app.deck_tree.get_children(), ())
+        self.assertEqual(self.app._deck_cards, ())
         self.assertIn("offline", self.app.deck_status_var.get())
+
+    def test_deck_table_filters_are_multiselectable_clearable_and_survive_refresh(self):
+        from swu.decklists import parse_json_deck, parse_text_deck
+
+        self._write_personal_csv()
+        result = import_karabast(
+            self.personal_csv, "Example", database_path=self.analysis_path,
+            leader_lookup={}, base_lookup={},
+        )
+        self.app.refresh_snapshots()
+        self.app.select_snapshot(result.snapshot_id)
+        self.app.open_deck_window()
+        self.app.deck_link_var.set("https://swudb.com/deck/example")
+        original = parse_text_deck(
+            "Leader\n1 | Example Leader\nMainDeck\n3 | Main card\n2 | Another card\n"
+            "Sideboard\n1 | Sideboard card\n"
+        )
+        self.app._show_decklist(original)
+        self.assertEqual(len(self.app.deck_tree.get_children()), 4)
+        self.assertIn("Main deck: 5", self.app.deck_info_var.get())
+        self.assertIn("Sideboard: 1", self.app.deck_info_var.get())
+
+        tree = self.app.deck_tree
+        event = SimpleNamespace(widget=tree, x=10, y=2)
+        with patch.object(tree, "identify_region", return_value="heading"), patch.object(
+            tree, "identify_column", return_value="#1"
+        ):
+            self.assertEqual(self.app._on_deck_right_click(event), "break")
+        self.assertEqual(set(self._selection_values()), {"Leader", "Main deck", "Sideboard"})
+        for value, variable in self.app._selection_dialog_variables.items():
+            variable.set(value in {"Main deck", "Sideboard"})
+        self.app._selection_dialog_apply.invoke()
+        self.root.update()
+        self.assertEqual(self._deck_sections(), ["Main deck", "Main deck", "Sideboard"])
+        self.assertIn("Main deck: 5", self.app.deck_info_var.get())
+
+        self.app._open_deck_column_filter("name")
+        for value, variable in self.app._selection_dialog_variables.items():
+            variable.set(value in {"Main card", "Sideboard card"})
+        self.app._selection_dialog_apply.invoke()
+        self.root.update()
+        self.assertEqual(self._deck_names(), ["Main card", "Sideboard card"])
+
+        self.app.clear_deck_filters()
+        self.app._open_deck_column_filter("section")
+        for value, variable in self.app._selection_dialog_variables.items():
+            variable.set(value == "Sideboard")
+        self.app._selection_dialog_apply.invoke()
+        self.root.update()
+        self.assertEqual(self._deck_sections(), ["Sideboard"])
+
+        refreshed = parse_json_deck({
+            "metadata": {"name": "Refreshed"},
+            "deck": [{"id": "JTL_001", "count": 2}],
+            "sideboard": [{"id": "JTL_002", "count": 1}],
+        })
+        with patch("swu.gui.fetch_decklist", return_value=refreshed):
+            self.assertTrue(self.app.refresh_deck_online())
+            self._wait_for_idle()
+        self.assertEqual(self._deck_sections(), ["Sideboard"])
+        self.assertEqual(self.app._deck_column_filters["section"], ("Sideboard",))
+
+        self.app._open_deck_column_filter("section")
+        self.assertEqual(set(self._selection_values()), {"Main deck", "Sideboard"})
+        self.app._selection_dialog_deselect_all.invoke()
+        self.app._selection_dialog_apply.invoke()
+        self.root.update()
+        self.assertEqual(self.app.deck_tree.get_children(), ())
+
+        self.app._open_deck_column_filter("section")
+        self.assertEqual(set(self._selection_values()), {"Main deck", "Sideboard"})
+        self.assertFalse(any(variable.get() for variable in self._selection_values().values()))
+        self.app._selection_dialog_select_all.invoke()
+        self.app._selection_dialog_apply.invoke()
+        self.root.update()
+        self.assertEqual(len(self.app.deck_tree.get_children()), 2)
+        self.assertTrue(self.app.clear_deck_filters())
+        self.assertEqual(self.app._deck_column_filters, {})
+        self.assertEqual(len(self.app.deck_tree.get_children()), 2)
+
+    def test_deck_card_text_detail_preserves_full_text_and_clears_stale_selection(self):
+        from swu.decklists import DeckCard, Decklist
+
+        self._write_personal_csv()
+        result = import_karabast(
+            self.personal_csv, "Example", database_path=self.analysis_path,
+            leader_lookup={}, base_lookup={},
+        )
+        self.app.refresh_snapshots()
+        self.app.select_snapshot(result.snapshot_id)
+        self.app.open_deck_window()
+
+        long_text = "First rule line.\n" + ("A detailed rule effect that continues across the card. " * 24)
+        duplicate_text = "Different printing text remains attached to its own row."
+        deck = Decklist("Readable deck", "", (
+            DeckCard("Main deck", "SET_001", 3, name="Twin Unit", text=long_text),
+            DeckCard("Main deck", "SET_002", 2, name="Twin Unit", text=duplicate_text),
+            DeckCard("Sideboard", "SET_003", 1, name="No Text Unit"),
+        ))
+        self.app._show_decklist(deck)
+        preview = self.app.deck_tree.set("deck-card-0", "text")
+        self.assertNotIn("\n", preview)
+        self.assertLessEqual(len(preview), 120)
+        self.assertTrue(preview.endswith("…"))
+        self.assertEqual(self.app.deck_text.cget("wrap"), "word")
+
+        self.app.deck_tree.selection_set("deck-card-0")
+        self.root.update()
+        self.assertEqual(self.app.deck_text.get("1.0", "end-1c"), long_text)
+        self.assertLess(self.app.deck_text.yview()[1], 1.0)
+
+        self.app.deck_tree.selection_set("deck-card-1")
+        self.root.update()
+        self.assertEqual(self.app.deck_text.get("1.0", "end-1c"), duplicate_text)
+        self.assertIn("Twin Unit", self.app.deck_text_title_var.get())
+
+        self.app._sort_tree(self.app.deck_tree, "id")
+        self.assertEqual(self.app.deck_tree.selection(), ("deck-card-1",))
+        self.assertEqual(self.app.deck_text.get("1.0", "end-1c"), duplicate_text)
+
+        self.app._apply_deck_column_filter("id", ("SET_002",))
+        self.root.update()
+        self.assertEqual(self.app.deck_tree.selection(), ("deck-card-1",))
+        self.assertEqual(self.app.deck_text.get("1.0", "end-1c"), duplicate_text)
+        self.app._apply_deck_column_filter("section", ("Sideboard",))
+        self.root.update()
+        self.assertEqual(self.app.deck_text.get("1.0", "end-1c"), "")
+        self.assertIn("Select a row", self.app.deck_text_title_var.get())
+
+        self.app.clear_deck_filters()
+        self.app.deck_tree.selection_set("deck-card-2")
+        self.root.update()
+        self.assertIn("No card text is available", self.app.deck_text.get("1.0", "end-1c"))
+
+        self.app.clear_deck_filters()
+        replacement_text = "Text from a newly loaded deck."
+        self.app._show_decklist(Decklist(
+            "Replacement", "", (DeckCard("Main deck", "SET_004", 1, name="New Unit", text=replacement_text),)
+        ))
+        self.root.update()
+        self.assertEqual(self.app.deck_tree.selection(), ())
+        self.assertEqual(self.app.deck_text.get("1.0", "end-1c"), "")
+        self.app.deck_tree.selection_set("deck-card-0")
+        self.root.update()
+        self.assertEqual(self.app.deck_text.get("1.0", "end-1c"), replacement_text)
+        self.app._invalidate_deck_view()
+        self.assertEqual(self.app.deck_text.get("1.0", "end-1c"), "")
+        self.assertEqual(self.app.deck_tree.get_children(), ())
+
+    def _selection_values(self):
+        return self.app._selection_dialog_variables
+
+    def _deck_sections(self):
+        return [
+            self.app.deck_tree.item(item, "values")[0]
+            for item in self.app.deck_tree.get_children()
+        ]
+
+    def _deck_names(self):
+        return [
+            self.app.deck_tree.item(item, "values")[2]
+            for item in self.app.deck_tree.get_children()
+        ]
 
     def test_deck_window_discards_result_after_link_change(self):
         self._write_personal_csv()
@@ -170,6 +337,7 @@ class SWUAnalysisGuiTests(unittest.TestCase):
         release.set()
         self._wait_for_idle()
         self.assertEqual(self.app.deck_tree.get_children(), ())
+        self.assertEqual(self.app._deck_cards, ())
         self.assertIn("Link changed", self.app.deck_status_var.get())
 
     def test_theme_styles_and_six_aspect_badges_are_available(self):
@@ -646,14 +814,19 @@ class SWUAnalysisGuiTests(unittest.TestCase):
 
         def render(snapshot_id, output_dir=None, filters=None, **_kwargs):
             calls.append((snapshot_id, output_dir, filters))
+            chart_names = (
+                "win_rate_by_leader.png",
+                "win_rate_by_leader_aspect.png",
+                "win_rate_by_deck_aspect.png",
+                "aspect_matchup_heatmap.png",
+                "popularity_vs_winrate.png",
+                "future_chart_type.png",
+            )
             return {
                 "rows_plotted": 1,
-                "charts": ("win_rate_by_leader.png", "popularity_vs_winrate.png"),
+                "charts": chart_names,
                 "warnings": (),
-                "images": {
-                    "win_rate_by_leader.png": image,
-                    "popularity_vs_winrate.png": image,
-                },
+                "images": {name: image for name in chart_names},
             }
 
         with patch("swu.gui.plot_snapshot", side_effect=render):
@@ -661,13 +834,39 @@ class SWUAnalysisGuiTests(unittest.TestCase):
             self._wait_for_idle()
             self.assertEqual(calls[-1][1], None)
             self.assertIsNotNone(self.app._chart_photo)
-            self.assertEqual(len(self.app._chart_photo_refs), 2)
+            self.assertEqual(len(self.app._chart_photo_refs), 6)
             self.assertLess(self.app._chart_photo_refs["win_rate_by_leader.png"].width(), 1600)
-            self.assertEqual(len(self.app._chart_gallery_frame.winfo_children()), 2)
+            self.assertEqual(len(self.app._chart_gallery_frame.winfo_children()), 6)
+            descriptions = (
+                "Win Rate by Opponent Leader",
+                "Win Rate by Opponent Leader Aspects",
+                "Win Rate by Opponent Leader and Base Aspect",
+                "Opponent Game Share by Leader and Base Aspects",
+                "Opponent Leader Popularity vs. Win Rate",
+                "Future Chart Type",
+            )
+            self.assertEqual(
+                tuple(
+                    card.winfo_children()[0].cget("text")
+                    for card in self.app._chart_gallery_frame.winfo_children()
+                ),
+                descriptions,
+            )
+            self.assertEqual(
+                tuple(self.app._chart_combo.cget("values")),
+                (
+                    "win_rate_by_leader.png",
+                    "win_rate_by_leader_aspect.png",
+                    "win_rate_by_deck_aspect.png",
+                    "aspect_matchup_heatmap.png",
+                    "popularity_vs_winrate.png",
+                    "future_chart_type.png",
+                ),
+            )
             self.app._clear_chart_type_selection()
             self.assertEqual(self.app._chart_photo_refs, {})
             self.app._select_all_chart_types()
-            self.assertEqual(len(self.app._chart_photo_refs), 2)
+            self.assertEqual(len(self.app._chart_photo_refs), 6)
             self.app._chart_columns_combo.set("1")
             self.app._show_chart_preview()
             self.root.update()
@@ -689,19 +888,209 @@ class SWUAnalysisGuiTests(unittest.TestCase):
             self.assertEqual(calls[-1][2], {})
 
             chart_export = self.directory / "selected-chart.png"
-            with patch.object(gui.filedialog, "asksaveasfilename", return_value=str(chart_export)):
+            with patch.object(
+                gui.filedialog, "asksaveasfilename", return_value=str(chart_export)
+            ) as save_dialog:
                 self.app.export_selected_chart()
             self.assertEqual(chart_export.read_bytes(), image)
+            self.assertEqual(
+                save_dialog.call_args.kwargs["initialfile"],
+                "win_rate_by_leader.png",
+            )
 
             all_export = self.directory / "all-charts"
             with patch.object(gui.filedialog, "askdirectory", return_value=str(all_export)):
                 self.app.export_all_charts()
             self.assertEqual(
                 {path.name for path in all_export.glob("*.png")},
-                {"win_rate_by_leader.png", "popularity_vs_winrate.png"},
+                {
+                    "win_rate_by_leader.png",
+                    "win_rate_by_leader_aspect.png",
+                    "win_rate_by_deck_aspect.png",
+                    "aspect_matchup_heatmap.png",
+                    "popularity_vs_winrate.png",
+                    "future_chart_type.png",
+                },
             )
             self.app.close_chart_window()
             self.assertIsNone(self.app._chart_window)
+
+    def test_chart_window_scrolls_over_dynamic_images_and_controls(self):
+        self._wait_for_idle()
+        self.app.personal_file_var.set(str(self._write_personal_csv()))
+        self.app.deck_var.set("Hemlock Blue")
+        self.assertTrue(self.app.import_snapshot())
+        self._wait_for_idle()
+        from PIL import Image
+
+        image_buffer = io.BytesIO()
+        Image.new("RGB", (1600, 1200), color="#304050").save(image_buffer, format="PNG")
+        image = image_buffer.getvalue()
+
+        def render(*_args, **_kwargs):
+            return {
+                "rows_plotted": 1,
+                "charts": ("first.png", "second.png"),
+                "warnings": (),
+                "images": {"first.png": image, "second.png": image},
+            }
+
+        with patch("swu.gui.plot_snapshot", side_effect=render):
+            self.app.open_chart_window()
+            self._wait_for_idle()
+            self.app._chart_columns_var.set("1")
+            self.app._render_chart_gallery()
+            self.root.update()
+
+            first_card = self.app._chart_gallery_frame.winfo_children()[0]
+            image_label = next(
+                child for child in first_card.winfo_children()
+                if isinstance(child, ttk.Label) and child.cget("image")
+            )
+            self.assertGreater(
+                self.app._chart_canvas.cget("scrollregion").count(" "), 0
+            )
+            self.app._chart_canvas.yview_moveto(0)
+            before = self.app._chart_canvas.yview()
+            image_label.event_generate("<MouseWheel>", x=8, y=8, delta=-120)
+            self.root.update()
+            self.assertGreater(
+                self.app._chart_canvas.yview()[0], before[0],
+                "wheel over the dynamically rendered chart image should scroll the gallery",
+            )
+
+            self.app._chart_canvas.yview_moveto(0)
+            before = self.app._chart_canvas.yview()
+            self.app._chart_combo.event_generate("<MouseWheel>", x=8, y=8, delta=-120)
+            self.root.update()
+            self.assertGreater(
+                self.app._chart_canvas.yview()[0], before[0],
+                "wheel over chart controls should use the gallery fallback target",
+            )
+
+            canvas = self.app._chart_canvas
+            canvas.yview_moveto(0)
+            before = canvas.yview()
+            image_label.event_generate("<Button-5>", x=8, y=8)
+            self.root.update()
+            self.assertGreater(canvas.yview()[0], before[0])
+
+            chart_window = self.app._chart_window
+            canvas.yview_moveto(0)
+            canvas.xview_moveto(0)
+            self.root.update()
+            overlay = tk.Toplevel(self.root)
+            overlay.geometry(
+                f"{chart_window.winfo_width()}x{chart_window.winfo_height()}"
+                f"+{chart_window.winfo_rootx()}+{chart_window.winfo_rooty()}"
+            )
+            self.root.update()
+            overlap = tk.Canvas(overlay, width=80, height=80)
+            overlap.place(
+                x=image_label.winfo_rootx() - overlay.winfo_rootx(),
+                y=image_label.winfo_rooty() - overlay.winfo_rooty(),
+            )
+            overlap.configure(scrollregion=(0, 0, 80, 800))
+            self.app._register_scroll_widget(overlap, overlap)
+            overlay.lower()
+            chart_window.lift()
+            self.root.update()
+
+            canvas.yview_moveto(0)
+            overlap.yview_moveto(0)
+            before = canvas.yview()
+            image_label.event_generate("<MouseWheel>", x=8, y=8, delta=-120)
+            self.root.update()
+            self.assertGreater(canvas.yview()[0], before[0])
+            self.assertEqual(overlap.yview()[0], 0.0)
+            overlay.destroy()
+
+    def test_chart_window_filters_share_state_and_reject_stale_dialogs(self):
+        self._wait_for_idle()
+        self.app.personal_file_var.set(str(self._write_personal_csv()))
+        self.app.deck_var.set("First Deck")
+        self.assertTrue(self.app.import_snapshot())
+        self._wait_for_idle()
+        first_snapshot_id = self.app._selected_snapshot_id
+        chart_calls = []
+
+        def render(snapshot_id, output_dir=None, filters=None, **_kwargs):
+            chart_calls.append((snapshot_id, filters))
+            return {
+                "rows_plotted": 1,
+                "charts": ("example.png",),
+                "warnings": (),
+                "images": {},
+            }
+
+        with patch("swu.gui.plot_snapshot", side_effect=render):
+            self.app.open_chart_window()
+            self._wait_for_idle()
+            self.assertEqual(
+                set(self.app._chart_filter_buttons),
+                {"leader", "base", "aspect", "opponent"},
+            )
+
+            self.app._chart_filter_buttons["leader"].invoke()
+            leader_dialog = self.app._selection_dialog_window
+            self.assertEqual(str(leader_dialog.transient()), str(self.app._chart_window))
+            self.app._selection_dialog_deselect_all.invoke()
+            self.app._selection_dialog_variables[
+                "Luke Skywalker | Jedi Knight"
+            ].set(True)
+            self.app._selection_dialog_apply.invoke()
+            self._wait_for_idle()
+            self.assertEqual(
+                self.app._analysis_filter_selections["leader"],
+                ("Luke Skywalker | Jedi Knight",),
+            )
+            self.assertEqual(
+                chart_calls[-1][1],
+                {"leader": ("Luke Skywalker | Jedi Knight",)},
+            )
+            self.assertEqual(self.app.filter_vars["leader"].get(), "1 selected")
+            self.app._chart_clear_filters_button.invoke()
+            self._wait_for_idle()
+            self.assertEqual(self.app._analysis_filter_selections, {})
+            self.assertEqual(self.app.filter_vars["leader"].get(), "All")
+            self.assertEqual(chart_calls[-1][1], {})
+
+            second_csv = self._write_personal_csv(self.directory / "Second Deck.csv")
+            second = import_karabast(
+                second_csv,
+                "Second Deck",
+                database_path=self.analysis_path,
+                leader_lookup={},
+                base_lookup={},
+            )
+            self.app.refresh_snapshots()
+            self.app.select_snapshot(second.snapshot_id)
+            self.app._chart_filter_buttons["base"].invoke()
+            stale_dialog = self.app._selection_dialog_window
+            self.app._selection_dialog_deselect_all.invoke()
+            self.app._selection_dialog_variables["Cunning Base"].set(True)
+            self.app.select_snapshot(first_snapshot_id)
+            self.app._selection_dialog_apply.invoke()
+            self.assertEqual(self.app._selected_snapshot_id, first_snapshot_id)
+            self.assertNotIn("base", self.app._analysis_filter_selections)
+            self.assertIn("selection changed", self.app.status_var.get().casefold())
+            self.assertFalse(stale_dialog.winfo_exists())
+
+            self.app._chart_filter_buttons["opponent"].invoke()
+            opponent_dialog = self.app._selection_dialog_window
+            self.assertEqual(str(opponent_dialog.transient()), str(self.app._chart_window))
+            self.app._selection_dialog_deselect_all.invoke()
+            opponent = next(iter(self.app._selection_dialog_variables))
+            self.app._selection_dialog_variables[opponent].set(True)
+            self.app._selection_dialog_apply.invoke()
+            self._wait_for_idle()
+            self.assertEqual(self.app._analysis_filter_selections["opponent"], (opponent,))
+            self.assertEqual(chart_calls[-1][1], {"opponent": (opponent,)})
+
+            self.app._chart_filter_buttons["base"].invoke()
+            opponent_dialog = self.app._selection_dialog_window
+            self.app.close_chart_window()
+            self.assertFalse(opponent_dialog.winfo_exists())
 
     def test_chart_preview_discards_stale_render_and_clears_empty_filter_results(self):
         self._wait_for_idle()
@@ -840,8 +1229,7 @@ class SWUAnalysisGuiTests(unittest.TestCase):
             len(self.app.benchmark_tree.get_children()), 1, self.app.status_var.get()
         )
         benchmark_item = self.app.benchmark_tree.get_children()[0]
-        self.app.benchmark_tree.selection_set(benchmark_item)
-        self.app._on_benchmark_selected()
+        self.assertEqual(self.app.benchmark_tree.selection(), (benchmark_item,))
         self.assertEqual(self.app.compare_meta_var.get(), "")
         meta_options = self.app.compare_meta_combo.cget("values")
         self.assertTrue(meta_options)
@@ -870,6 +1258,109 @@ class SWUAnalysisGuiTests(unittest.TestCase):
         self.assertFalse(unavailable.available)
         self.assertIn("COMPARISON UNAVAILABLE", self.app.hri_summary_var.get())
         self.assertIn("does not match", self.app.hri_details_var.get())
+
+    def test_hri_library_controls_explain_source_and_manual_file_names(self):
+        self.assertIn("Holocron Rating Index", self.app.hri_intro_label.cget("text"))
+        self.assertIn("archetype_matchup_pair_stats.csv", self.app.hri_file_instructions_label.cget("text"))
+        self.assertIn("archetype_cards.csv", self.app.hri_file_instructions_label.cget("text"))
+        self.assertIn("metas.csv", self.app.hri_file_instructions_label.cget("text"))
+        self.assertIn("manifest.json", self.app.hri_file_instructions_label.cget("text"))
+        self.assertEqual(self.app.hri_import_form.winfo_manager(), "")
+        self.app.hri_setup_button.invoke()
+        self.assertEqual(self.app.hri_import_form.winfo_manager(), "pack")
+
+        with patch.object(gui.webbrowser, "open", return_value=True) as open_browser:
+            self.app.hri_open_data_button.invoke()
+        open_browser.assert_called_once_with("https://hri.gg/data")
+
+    def test_hri_library_download_works_without_snapshot_and_does_not_compare(self):
+        matchup_path, cards_path, metas_path = self._write_hri_fixture()
+        benchmark = import_hri_csv(
+            matchup_path,
+            cards_path=cards_path,
+            metas_path=metas_path,
+            database_path=self.analysis_path,
+        )
+        self.assertIsNone(self.app._selected_snapshot_id)
+
+        with patch.object(gui, "download_latest_hri_benchmark", return_value=benchmark) as download, patch.object(
+            gui.messagebox, "askyesno"
+        ) as confirmation, patch.object(self.app, "compare_hri") as compare:
+            self.app.hri_refresh_button.invoke()
+            self._wait_for_idle()
+
+        download.assert_called_once_with(database_path=self.analysis_path)
+        confirmation.assert_not_called()
+        compare.assert_not_called()
+        self.assertEqual(
+            self.app.benchmark_tree.selection(), (str(benchmark.benchmark_id),)
+        )
+        self.assertTrue(self.app.compare_meta_combo.cget("values"))
+        self.assertEqual(self.app.comparison_tree.get_children(), ())
+        self.assertIn("period to compare", self.app.status_var.get().casefold())
+
+    def test_hri_library_download_remains_available_for_karabast_and_duplicate(self):
+        self.app.personal_file_var.set(str(self._write_personal_csv()))
+        self.app.deck_var.set("Hemlock Blue")
+        self.assertTrue(self.app.import_snapshot())
+        self._wait_for_idle()
+        selected_snapshot = self.app._selected_snapshot_id
+
+        matchup_path, cards_path, metas_path = self._write_hri_fixture()
+        import_hri_csv(
+            matchup_path,
+            cards_path=cards_path,
+            metas_path=metas_path,
+            database_path=self.analysis_path,
+        )
+        duplicate = import_hri_csv(
+            matchup_path,
+            cards_path=cards_path,
+            metas_path=metas_path,
+            database_path=self.analysis_path,
+        )
+        self.assertTrue(duplicate.duplicate)
+
+        with patch.object(gui, "download_latest_hri_benchmark", return_value=duplicate) as download, patch.object(
+            gui.messagebox, "askyesno"
+        ) as confirmation, patch.object(self.app, "compare_hri") as compare:
+            self.app.hri_refresh_button.invoke()
+            self._wait_for_idle()
+
+        download.assert_called_once_with(database_path=self.analysis_path)
+        confirmation.assert_not_called()
+        compare.assert_not_called()
+        self.assertEqual(self.app._selected_snapshot_id, selected_snapshot)
+        self.assertIn("individual game outcomes", self.app.status_var.get())
+        self.assertIn("exact duplicate", self.app.status_var.get())
+
+    def test_hri_library_download_reports_failures_and_blocks_concurrent_imports(self):
+        matchup_path, cards_path, metas_path = self._write_hri_fixture()
+        benchmark = import_hri_csv(
+            matchup_path,
+            cards_path=cards_path,
+            metas_path=metas_path,
+            database_path=self.analysis_path,
+        )
+        self.app.refresh_benchmarks()
+        previous_rows = self.app.benchmark_tree.get_children()
+
+        self.app._active_operations.add("analysis")
+        with patch.object(gui, "download_latest_hri_benchmark") as download:
+            self.assertFalse(self.app.refresh_hri_library())
+            download.assert_not_called()
+        self.app._active_operations.remove("analysis")
+
+        with patch.object(
+            gui, "download_latest_hri_benchmark", side_effect=RuntimeError("network unavailable")
+        ) as download:
+            self.app.hri_refresh_button.invoke()
+            self._wait_for_idle()
+
+        download.assert_called_once_with(database_path=self.analysis_path)
+        self.assertIn("network unavailable", self.app.status_var.get())
+        self.assertEqual(self.app.benchmark_tree.get_children(), previous_rows)
+        self.assertEqual(previous_rows, (str(benchmark.benchmark_id),))
 
     def test_latest_hri_poll_is_confirmed_and_compares_in_selected_snapshot_page(self):
         personal_path = self._write_personal_csv()
