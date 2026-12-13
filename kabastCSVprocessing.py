@@ -4,6 +4,7 @@ A comprehensive tool for analyzing and visualizing match data from Star Wars Unl
 Requires: pandas, matplotlib, seaborn, tkinter.
 """
 import sys
+import io
 import pandas as pd
 import json
 # import seaborn as sns
@@ -16,12 +17,14 @@ from pathlib import Path
 
 import os
 
-import unicodedata
 from matplotlib.patches import Wedge
 from matplotlib.offsetbox import AnnotationBbox, DrawingArea
+from swu.analysis.common import get_leader_data as lookup_leader_data
 from swu.analysis.full import process_match_data as analyze_match_data
+from swu.analysis.imports import ImportValidationError
 from swu.cards import build_lookups as make_card_lookups, load_cards
 from swu.reporting import generate_reports
+from swu.theme import ASPECT_STYLES, PALETTE as SWU_PALETTE
 
 # --- GLOBAL LOOKUPS ---
 leader_lookup = {}
@@ -38,48 +41,8 @@ def get_resource_path(relative_path):
 
     return os.path.join(base_path, relative_path)
 
-def strip_accents(s):
-    return ''.join(c for c in unicodedata.normalize('NFD', s)
-                  if unicodedata.category(c) != 'Mn')
-
 def get_leader_data(name):
-    if not name:
-        return {}
-    
-    name_lower = name.lower()
-    # Try direct lookup
-    data = leader_lookup.get(name_lower)
-    if data:
-        return data
-    
-    # Try name without accents
-    name_stripped = strip_accents(name_lower)
-    data = leader_lookup.get(name_stripped)
-    if data:
-        return data
-    
-    # Fallback for "Name | Subtitle" failure
-    if " | " in name_lower:
-        base_name = name_lower.split(" | ")[0].strip()
-        data = leader_lookup.get(base_name)
-        if data:
-            return data
-        
-        # Try base name without accents
-        base_name_stripped = strip_accents(base_name)
-        data = leader_lookup.get(base_name_stripped)
-        if data:
-            return data
-    
-    # Very loose fallback for common typos/variations (e.g. "Vel Sarhta" -> "Vel Sartha")
-    # Only if name is relatively short and we find a close match
-    for k in leader_lookup:
-        if len(k) > 5 and len(name_lower) > 5:
-            # Check if one is a substring of the other or they are very similar
-            if k in name_lower or name_lower in k:
-                return leader_lookup[k]
-            
-    return {}
+    return lookup_leader_data(name, leader_lookup)
 
 SET_ORDER = {
     "SOR": 0,
@@ -93,21 +56,16 @@ SET_ORDER = {
 }
 
 # --- STYLING ---
-# Star Wars inspired colors (from SWU aspects and general themes)
+# Keep generated reports aligned with the desktop application's palette.
 SW_COLORS = {
-    "Vigilance": "blue",
-    "Command": "green",
-    "Aggression": "red",
-    "Cunning": "yellow",
-    "Heroism": "white",
-    "Villainy": "black",
-    "Neutral": "#808080",
-    "Highlight": "#ff00ff",
-    "Background": "#1a1a1a",
-    "Text": "#FFD700",
-    "Grid": "#404040",
-    "WinRateHigh": "#90EE90",
-    "WinRateLow": "#FFB6C1"
+    **{aspect: style["color"] for aspect, style in ASPECT_STYLES.items()},
+    "Neutral": SWU_PALETTE["muted"],
+    "Highlight": SWU_PALETTE["gold"],
+    "Background": SWU_PALETTE["background"],
+    "Text": SWU_PALETTE["text"],
+    "Grid": SWU_PALETTE["grid"],
+    "WinRateHigh": SWU_PALETTE["green"],
+    "WinRateLow": SWU_PALETTE["red"],
 }
 
 def format_aspects(aspect_list):
@@ -161,13 +119,8 @@ DISCLAIMER_TEXT = ("Output is in no way affiliated with Disney or Fantasy Flight
 # Adjusted colors for text to ensure legibility on the Background (#1a1a1a)
 # Black (Villainy) becomes light gray, White (Heroism) remains white, etc.
 TEXT_ASPECT_COLORS = {
-    "Vigilance": "#4169E1", # Royal Blue
-    "Command": "#32CD32",   # Lime Green
-    "Aggression": "#FF4500", # Orange Red
-    "Cunning": "#FFD700",   # Gold
-    "Heroism": "#FFFFFF",    # White
-    "Villainy": "#D3D3D3",  # Light Gray
-    "Neutral": "#A9A9A9"    # Dark Gray
+    **{aspect: style["text"] for aspect, style in ASPECT_STYLES.items()},
+    "Neutral": SWU_PALETTE["muted"],
 }
 
 # HATCH PATTERNS for aspects logic
@@ -213,7 +166,7 @@ plt.rcParams['figure.facecolor'] = SW_COLORS["Background"]
 plt.rcParams['axes.facecolor'] = SW_COLORS["Background"]
 plt.rcParams['axes.edgecolor'] = SW_COLORS["Text"]
 plt.rcParams['axes.labelcolor'] = SW_COLORS["Text"]
-plt.rcParams['axes.titlecolor'] = SW_COLORS["Text"]
+plt.rcParams['axes.titlecolor'] = SW_COLORS["Highlight"]
 plt.rcParams['xtick.color'] = SW_COLORS["Text"]
 plt.rcParams['ytick.color'] = SW_COLORS["Text"]
 plt.rcParams['grid.color'] = SW_COLORS["Grid"]
@@ -351,10 +304,25 @@ def multi_select_listbox(title, prompt, options, initial_selections=None):
     return selection_state["result"]
 
 # --- PLOTTING FUNCTIONS ---
-def generate_plots(data, output_dir, prefix="", filename_stem="", highlighted=None):
+def generate_plots(
+    data, output_dir, prefix="", filename_stem="", highlighted=None, image_sink=None, dpi=300
+):
     if highlighted is None:
         highlighted = []
-    os.makedirs(output_dir, exist_ok=True)
+    if output_dir is not None:
+        os.makedirs(output_dir, exist_ok=True)
+    elif image_sink is None:
+        raise ValueError("An output directory or image sink is required")
+
+    def save_chart(fig, filename):
+        image_buffer = io.BytesIO()
+        fig.savefig(image_buffer, format="png", dpi=dpi)
+        image_data = image_buffer.getvalue()
+        if output_dir is not None:
+            with open(os.path.join(output_dir, filename), "wb") as image_file:
+                image_file.write(image_data)
+        if image_sink is not None:
+            image_sink[filename] = image_data
     
     # Format prefix for title: "Full Data" or "Meta Filter"
     title_filter = "Full Data" if "Full Dataset" in prefix else "Meta Filter"
@@ -432,7 +400,7 @@ def generate_plots(data, output_dir, prefix="", filename_stem="", highlighted=No
     plt.tight_layout(rect=[0, 0.03, 1, 1])
     # Add Star Wars property disclaimer at the bottom
     fig.text(0.5, 0.01, DISCLAIMER_TEXT, ha='center', fontsize=8, color=SW_COLORS["Text"], alpha=0.7)
-    plt.savefig(os.path.join(output_dir, "win_rate_by_leader_aspect.png"), dpi=300)
+    save_chart(fig, "win_rate_by_leader_aspect.png")
     plt.close()
 
     # 1c. Win Rate by Deck Aspect Combination (Leader + Base)
@@ -453,7 +421,11 @@ def generate_plots(data, output_dir, prefix="", filename_stem="", highlighted=No
     leader_order_df = pd.DataFrame({"LeaderNorm": top_10_names})
     
     # Enrich with sorting keys for leaders
-    leader_order_df[["SetRank", "AlignmentRank", "AspectRank"]] = leader_order_df["LeaderNorm"].apply(get_leader_sort_info)
+    sort_columns = ["SetRank", "AlignmentRank", "AspectRank"]
+    sort_values = [get_leader_sort_info(name).tolist() for name in top_10_names]
+    leader_order_df[sort_columns] = pd.DataFrame(
+        sort_values, index=leader_order_df.index, columns=sort_columns
+    )
     
     # Final sorting of the top 10: 1. Set Number 2. Alignment 3. Leader Aspect color 4. Alphabetical
     leader_order_df = leader_order_df.sort_values(["SetRank", "AlignmentRank", "AspectRank", "LeaderNorm"])
@@ -541,7 +513,7 @@ def generate_plots(data, output_dir, prefix="", filename_stem="", highlighted=No
     plt.tight_layout(rect=[0, 0.03, 1, 1])
     # Add Star Wars property disclaimer at the bottom
     fig.text(0.5, 0.01, DISCLAIMER_TEXT, ha='center', fontsize=8, color=SW_COLORS["Text"], alpha=0.7)
-    plt.savefig(os.path.join(output_dir, "win_rate_by_deck_aspect.png"), dpi=300)
+    save_chart(fig, "win_rate_by_deck_aspect.png")
     plt.close()
 
     # 2. Top Opponent Leaders (prioritize most games played)
@@ -691,7 +663,7 @@ def generate_plots(data, output_dir, prefix="", filename_stem="", highlighted=No
     plt.tight_layout(rect=[0, 0.03, 1, 1])
     # Add Star Wars property disclaimer at the bottom
     fig.text(0.5, 0.01, DISCLAIMER_TEXT, ha='center', fontsize=8, color=SW_COLORS["Text"], alpha=0.7)
-    plt.savefig(os.path.join(output_dir, "win_rate_by_leader.png"), dpi=300)
+    save_chart(fig, "win_rate_by_leader.png")
     plt.close()
 
     # 3. Game Popularity Heatmap
@@ -782,11 +754,8 @@ def generate_plots(data, output_dir, prefix="", filename_stem="", highlighted=No
         plt.tight_layout(rect=[0, 0.03, 1, 1])
         # Add Star Wars property disclaimer at the bottom
         fig.text(0.5, 0.01, DISCLAIMER_TEXT, ha='center', fontsize=8, color=SW_COLORS["Text"], alpha=0.7)
-        plt.savefig(os.path.join(output_dir, "aspect_matchup_heatmap.png"), dpi=300)
+        save_chart(fig, "aspect_matchup_heatmap.png")
         plt.close()
-    else:
-        print(f"DEBUG: Skipping heatmap for {prefix} because data is empty or total games is 0.")
-
     # 4. Scatter Plot (Replacing Bubble Chart)
     fig, ax = plt.subplots(figsize=(16, 12)) # Slightly larger figure
     # For scatter plot, use the top 30 most played leaders to avoid overcrowding.
@@ -905,7 +874,7 @@ def generate_plots(data, output_dir, prefix="", filename_stem="", highlighted=No
     plt.tight_layout(rect=[0, 0.03, 0.9, 1]) # Make room on the right for the text box
     # Add Star Wars property disclaimer at the bottom
     fig.text(0.5, 0.01, DISCLAIMER_TEXT, ha='center', fontsize=8, color=SW_COLORS["Text"], alpha=0.7)
-    plt.savefig(os.path.join(output_dir, "popularity_vs_winrate.png"), dpi=300)
+    save_chart(fig, "popularity_vs_winrate.png")
     plt.close()
 
 # --- PERSISTENCE AND DATA PROCESSING HELPERS ---
@@ -995,16 +964,25 @@ def get_hatch_color_robust(row):
     return SW_COLORS["Neutral"]
 
 def load_card_data():
-    cards = load_cards()
+    try:
+        cards = load_cards()
+    except Exception as error:
+        print(f"Error loading card catalog: {error}")
+        return []
     if not cards:
-        print("Error: Card metadata file all_cards.json not found.")
+        print(
+            "Error: Card catalog is empty. Import a full export with "
+            "python -m swu.database import --file PATH."
+        )
     return cards
 
 def build_lookups(cards):
     return make_card_lookups(cards)
 
-def process_match_data(selected_files, l_lookup, b_lookup):
-    return analyze_match_data(selected_files, l_lookup, b_lookup)
+def process_match_data(selected_files, l_lookup, b_lookup, confirm_disjoint=False):
+    return analyze_match_data(
+        selected_files, l_lookup, b_lookup, confirm_disjoint=confirm_disjoint
+    )
 
 # --- MAIN EXECUTION ---
 def main():
@@ -1025,6 +1003,17 @@ def main():
         print("No files selected. Exiting.")
         return
 
+    confirm_disjoint = False
+    if len(selected_files) > 1:
+        confirm_disjoint = messagebox.askyesno(
+            "Confirm non-overlapping exports",
+            "Selected exports may contain cumulative or overlapping results. "
+            "Continue only if you confirm these files represent disjoint results.",
+        )
+        if not confirm_disjoint:
+            print("Multiple-file aggregation was cancelled.")
+            return
+
     # Load card metadata
     cards = load_card_data()
     if not cards:
@@ -1039,7 +1028,14 @@ def main():
         filename_stem = f"Aggregated_{len(selected_files)}_files_{Path(selected_files[0]).stem}"
 
     # Load and process match results
-    df = process_match_data(selected_files, leader_lookup, base_lookup)
+    try:
+        df = process_match_data(
+            selected_files, leader_lookup, base_lookup, confirm_disjoint=confirm_disjoint
+        )
+    except (ImportValidationError, OSError, ValueError) as error:
+        print(f"Unable to process selected CSV files: {error}")
+        messagebox.showerror("Invalid opponent statistics", str(error))
+        return
     if df is None:
         print("No valid data found in selected files. Exiting.")
         return
@@ -1050,13 +1046,13 @@ def main():
     print("Generating full report...")
     report_paths = generate_reports(df, "plots", filename_stem, generate_plots)
     full_plots_dir = report_paths["full"]
-    meta_plots_dir = report_paths["meta"]
+    selected_opponents_dir = report_paths["selected_opponents"]
     print(f"Full report generated in {full_plots_dir}")
 
     # 2. Meta Selection
     available_leaders = df["LeaderNorm"].unique().tolist()
     print(f"Found {len(available_leaders)} available leaders.")
-    print("Opening leader meta selection dialog...")
+    print("Opening selected-opponents leader selection dialog...")
     root.deiconify() # Briefly show root if it's hidden to ensure children work correctly
     root.title("SWU Deck Stats")
     root.geometry("1x1+0+0") # Make it tiny and out of the way
@@ -1068,8 +1064,8 @@ def main():
         print("Warning: No leaders found in data to select.")
         selected_leaders = []
     else:
-        selected_leaders = multi_select_listbox("Leader Meta Analysis", 
-                                              "Select leaders to include in the meta analysis.\nOnly these leaders will be used for the 'Meta' plots.", 
+        selected_leaders = multi_select_listbox("Selected Opponents Report", 
+                                              "Select opponent leaders for this personal-data subset report.", 
                                               available_leaders,
                                               initial_selections=meta_list)
     root.withdraw()
@@ -1086,13 +1082,17 @@ def main():
                 
         save_meta_leaders(sorted(list(new_meta_set)))
         
-        print(f"Generating meta report for {len(selected_leaders)} leaders: {selected_leaders}")
+        print(f"Generating selected-opponents report for {len(selected_leaders)} leaders: {selected_leaders}")
         generate_reports(df, "plots", filename_stem, generate_plots,
                         selected_leaders=selected_leaders, include_full=False)
-        print(f"Meta report generated in {meta_plots_dir}")
-        messagebox.showinfo("Success", f"Reports generated!\n\nFull report: {full_plots_dir}\nMeta report: {meta_plots_dir}")
+        print(f"Selected-opponents report generated in {selected_opponents_dir}")
+        messagebox.showinfo(
+            "Success",
+            f"Reports generated!\n\nFull report: {full_plots_dir}\n"
+            f"Selected-opponents report: {selected_opponents_dir}",
+        )
     else:
-        print("No leaders selected for meta. Skipping meta analysis.")
+        print("No leaders selected. Skipping selected-opponents report.")
         messagebox.showinfo("Success", f"Full report generated in:\n{full_plots_dir}")
 
     print("Processing complete.")
