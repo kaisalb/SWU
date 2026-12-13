@@ -19,10 +19,14 @@ import os
 import unicodedata
 from matplotlib.patches import Wedge
 from matplotlib.offsetbox import AnnotationBbox, DrawingArea
+from swu.analysis.full import process_match_data as analyze_match_data
+from swu.cards import build_lookups as make_card_lookups, load_cards
+from swu.reporting import generate_reports
 
 # --- GLOBAL LOOKUPS ---
 leader_lookup = {}
 base_lookup = {}
+root = None
 
 def get_resource_path(relative_path):
     """ Get absolute path to resource, works for dev and for PyInstaller """
@@ -246,12 +250,6 @@ def get_aspect_color(aspects, use_text_colors=False):
         return palette.get(alignments[0], palette["Neutral"])
         
     return palette["Neutral"]
-
-# Set up GUI for file selection
-root = tk.Tk()
-root.withdraw()
-root.configure(bg=SW_COLORS["Background"])
-root.attributes("-topmost", True)
 
 def normalize_leader(name):
     # Some exports might use pipes, like "Darth Vader | Unstoppable"
@@ -997,100 +995,24 @@ def get_hatch_color_robust(row):
     return SW_COLORS["Neutral"]
 
 def load_card_data():
-    # Try minified version first
-    cards_file = get_resource_path("all_cards_min.json")
-    if not os.path.exists(cards_file):
-        cards_file = get_resource_path("all_cards.json")
-    
-    if not os.path.exists(cards_file):
-        # Fallback to current directory for dev
-        if os.path.exists("all_cards_min.json"):
-            cards_file = "all_cards_min.json"
-        else:
-            cards_file = "all_cards.json"
-    
-    if not os.path.exists(cards_file):
-        print(f"Error: Card metadata file {cards_file} not found.")
-        return []
-
-    with open(cards_file, "r", encoding="utf-8") as f:
-        return json.load(f)
+    cards = load_cards()
+    if not cards:
+        print("Error: Card metadata file all_cards.json not found.")
+    return cards
 
 def build_lookups(cards):
-    l_lookup = {}
-    b_lookup = {}
-    for card in cards:
-        name = card.get("Name")
-        subtitle = card.get("Subtitle")
-        card_type = card.get("Type")
-        if card_type == "Leader":
-            aspects = card.get("Aspects", [])
-            entry = {
-                "aspects": sorted(aspects), 
-                "subtitle": subtitle,
-                "set": card.get("Set"),
-                "number": card.get("Number")
-            }
-            if subtitle:
-                l_lookup[f"{name} | {subtitle}".lower()] = entry
-                l_lookup[strip_accents(f"{name} | {subtitle}".lower())] = entry
-            if name.lower() not in l_lookup:
-                l_lookup[name.lower()] = entry
-            name_stripped = strip_accents(name.lower())
-            if name_stripped not in l_lookup:
-                l_lookup[name_stripped] = entry
-        elif card_type == "Base":
-            aspects = card.get("Aspects", [])
-            b_lookup[name] = {
-                "aspect": aspects[0] if aspects else None,
-                "hp": card.get("HP", None)
-            }
-    return l_lookup, b_lookup
+    return make_card_lookups(cards)
 
 def process_match_data(selected_files, l_lookup, b_lookup):
-    dataframes = []
-    for file_path in selected_files:
-        try:
-            temp_df = pd.read_csv(file_path)
-            dataframes.append(temp_df)
-        except Exception as e:
-            print(f"Error loading {file_path}: {e}")
-
-    if not dataframes:
-        return None
-
-    df = pd.concat(dataframes, ignore_index=True)
-    df["LeaderNorm"] = df["OpponentLeader"].apply(normalize_leader)
-    df["BaseNorm"] = df["OpponentBase"].apply(normalize_base)
-
-    df["LeaderAspects"] = df["LeaderNorm"].apply(lambda x: get_leader_data(x).get("aspects"))
-    df["LeaderSubtitle"] = df["LeaderNorm"].apply(lambda x: get_leader_data(x).get("subtitle"))
-    df["LeaderSet"] = df["LeaderNorm"].apply(lambda x: get_leader_data(x).get("set"))
-    df["LeaderNumber"] = df["LeaderNorm"].apply(lambda x: get_leader_data(x).get("number"))
-
-    def get_base_aspect_local(name):
-        aspect = b_lookup.get(name, {}).get("aspect")
-        if aspect: return aspect
-        name_lower = name.lower()
-        if "aggression" in name_lower: return "Aggression"
-        if "cunning" in name_lower: return "Cunning"
-        if "vigilance" in name_lower: return "Vigilance"
-        if "command" in name_lower: return "Command"
-        return None
-
-    df["BaseAspect"] = df["BaseNorm"].apply(get_base_aspect_local)
-    df["BaseHP"] = df["BaseNorm"].apply(lambda x: b_lookup.get(x, {}).get("hp"))
-    df["Wins"] = pd.to_numeric(df["Wins"], errors='coerce').fillna(0)
-    df["Losses"] = pd.to_numeric(df["Losses"], errors='coerce').fillna(0)
-    
-    df["LeaderAspectsStr"] = df["LeaderAspects"].apply(lambda x: format_aspects(x) if isinstance(x, list) else "Unknown")
-    df["DeckAspects"] = df.apply(combine_deck_aspects, axis=1)
-    
-    return df
+    return analyze_match_data(selected_files, l_lookup, b_lookup)
 
 # --- MAIN EXECUTION ---
 def main():
-    global leader_lookup, base_lookup
+    global leader_lookup, base_lookup, root
+    root = tk.Tk()
+    root.withdraw()
+    root.configure(bg=SW_COLORS["Background"])
+    root.attributes("-topmost", True)
     # --- DATA PROCESSING ---
     selected_files = filedialog.askopenfilenames(
         title="Select one or more CSV files you want to process and aggregate",
@@ -1122,14 +1044,13 @@ def main():
         print("No valid data found in selected files. Exiting.")
         return
 
-    full_plots_dir = os.path.join("plots", filename_stem, "full_report")
-    meta_plots_dir = os.path.join("plots", filename_stem, "meta_report")
-
     meta_list = load_meta_leaders()
 
     # 1. Process Full Dataset
     print("Generating full report...")
-    generate_plots(df, full_plots_dir, prefix="Full Dataset: ", filename_stem=filename_stem)
+    report_paths = generate_reports(df, "plots", filename_stem, generate_plots)
+    full_plots_dir = report_paths["full"]
+    meta_plots_dir = report_paths["meta"]
     print(f"Full report generated in {full_plots_dir}")
 
     # 2. Meta Selection
@@ -1166,8 +1087,8 @@ def main():
         save_meta_leaders(sorted(list(new_meta_set)))
         
         print(f"Generating meta report for {len(selected_leaders)} leaders: {selected_leaders}")
-        meta_df = df[df["LeaderNorm"].isin(selected_leaders)]
-        generate_plots(meta_df, meta_plots_dir, prefix="Meta: ", filename_stem=filename_stem, highlighted=selected_leaders)
+        generate_reports(df, "plots", filename_stem, generate_plots,
+                        selected_leaders=selected_leaders, include_full=False)
         print(f"Meta report generated in {meta_plots_dir}")
         messagebox.showinfo("Success", f"Reports generated!\n\nFull report: {full_plots_dir}\nMeta report: {meta_plots_dir}")
     else:

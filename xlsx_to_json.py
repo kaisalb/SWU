@@ -173,41 +173,11 @@ def process_set(xl, sheet_name, set_code, subtitle_lookup=None):
         
     return processed_cards
 
-def main():
-    excel_file = "all_sets.xlsx"
-    if not os.path.exists(excel_file):
-        print(f"Error: {excel_file} not found.")
-        return
-        
-    xl = pd.ExcelFile(excel_file)
-    sheet_map = {
-        "1  - Spark of Rebellion": "SOR",
-        "2 - Shadows of the Galaxy": "SHD",
-        "3 - Twilight of the Republic": "TWI",
-        "4 - Jump to Lightspeed": "JTL",
-        "5 - Legends of the Force": "LOF",
-        "6 - Secrets of Power": "SEC",
-        "7 - A Lawless Time": "LAW",
-        "Promos": "PRM"
-    }
-    
-    # Load leader subtitles if mapping file exists
-    subtitle_lookup = {}
-    if os.path.exists("leader_subtitles.json"):
-        with open("leader_subtitles.json", "r", encoding="utf-8") as f:
-            subtitle_lookup = json.load(f)
-            
-    all_cards = []
-    for sheet_name, set_code in sheet_map.items():
-        if sheet_name in xl.sheet_names:
-            all_cards.extend(process_set(xl, sheet_name, set_code, subtitle_lookup))
-        else:
-            print(f"Warning: Sheet {sheet_name} not found in Excel file.")
-            
-    with open("all_cards.json", "w", encoding="utf-8") as f:
-        json.dump(all_cards, f, indent=2)
-        
-    print(f"Successfully processed {len(all_cards)} cards and updated all_cards.json")
+def main(excel_file="all_sets.xlsx", output_file="all_cards.json",
+         subtitles_file="leader_subtitles.json", sheet_map=None):
+    from swu.card_import import convert_workbook
+
+    return convert_workbook(excel_file, output_file, subtitles_file, sheet_map)
 
 if __name__ == "__main__":
     main()

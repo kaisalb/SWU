@@ -25,15 +25,6 @@ For both the Full and Meta reports, the following visualizations are produced:
 - `aspect_matchup_heatmap.png`: Heatmap showing performance of different aspect combinations against each other.
 - `popularity_vs_winrate.png`: A bubble chart showing the relationship between how often a deck is played and its success rate.
 
-## Light Version: `karabastCSVprocessing_light.py`
-
-This is a portable version of the main tool designed to be fast and dependency-light. It provides the same core functionality and visualization quality as the full version but without the need for `pandas`.
-
-### Key Differences
-- **No Pandas Dependency**: Uses native Python `csv` and `json` modules for data processing, making it easier to run in environments where installing large libraries is difficult.
-- **Improved Dialog Logic**: Includes more robust window management for the Meta Analysis selection dialog.
-- **Consistent Visuals**: Generates identical plots to the full version, including aspect-based hatching and Star Wars-themed color schemes.
-
 ## Standalone Executable: `SWU_Deck_Stats.exe`
 
 For users who do not have Python installed, a pre-compiled standalone executable is available in the `dist/` directory.
@@ -48,31 +39,26 @@ For users who do not have Python installed, a pre-compiled standalone executable
 2. Run `SWU_Deck_Stats.exe`.
 3. Follow the same steps as the Python scripts for file selection and meta report generation.
 
+The executable in `dist/` is a prebuilt artifact and does not include subsequent source changes; rebuild it separately when you want those changes bundled.
+
 #### Note on Windows Defender SmartScreen
 Since this is a hobbyist tool and is not digitally signed, Windows may display a **"Windows protected your PC"** message when you first run the `.exe`. 
 - To run anyway: Click **"More info"** then click **"Run anyway"**.
 
 ## Requirements
 
-### Full Version (`kabastCSVprocessing.py`)
+### Analysis Script (`kabastCSVprocessing.py`)
 - Python 3.x
-- `pandas`, `openpyxl` (for Excel processing)
-- `matplotlib`, `seaborn`
+- `pandas` (CSV analysis)
+- `matplotlib` (plot generation)
 - `tkinter` (usually included with Python)
-
-### Light Version (`karabastCSVprocessing_light.py`)
-- Python 3.x
-- `matplotlib`
-- `tkinter` (usually included with Python)
-- *Note: `pandas` and `seaborn` are NOT required.*
+- `openpyxl` (required with `pandas` for Excel workbook import)
 
 ## Usage (Scripts)
 
-1. Run either the full or light script:
+1. Run the analysis script:
    ```bash
    python kabastCSVprocessing.py
-   # OR
-   python karabastCSVprocessing_light.py
    ```
 2. A file selection dialog will appear. Select the CSV(s) you wish to analyze.
 3. Once the full report is generated, a second dialog will appear asking you to select which leaders to include in the **Meta Analysis**.
@@ -83,6 +69,29 @@ Since this is a hobbyist tool and is not digitally signed, Windows may display a
 - `xlsx_to_json.py`: Processes the `all_sets.xlsx` file (manually compiled from official data) to generate `all_cards.json`. It handles subtitle extraction, aspect identification, and card numbering for all sets including Spark of Rebellion (SOR) up to A Lawless Time (LAW).
 - `list_leaders.py`: A simple utility to list all unique leaders found in `all_cards.json`.
 - `debug_hatching.py`: A visualization script to test and verify the aspect-based hatching patterns used in the main reports.
+
+## Reusable Modules
+
+The scripts remain supported as command-line entry points, while reusable data and report logic now lives in the `swu` package:
+
+- `swu.cards`: loads the JSON catalog and provides `CardCatalog.search(query, card_type=None, set_code=None)` for card review, as well as leader/base lookup construction.
+- `swu.card_import`: converts workbook sheets to JSON through `convert_workbook(excel_file, output_file, subtitles_file, sheet_map)`. Missing optional sheets are reported and skipped. `xlsx_to_json.main(...)` exposes the same configurable paths while retaining the default script behavior.
+- `swu.analysis.full`: pandas-backed CSV processing for the comprehensive report workflow.
+- `swu.reporting`: dialog-free full/meta report orchestration that accepts an analysis result and a plotting callback.
+
+Example catalog and analysis use:
+
+```python
+from swu.cards import CardCatalog, build_lookups
+from swu.analysis.full import process_match_data
+
+catalog = CardCatalog.from_json("all_cards.json")
+leaders = catalog.search("Vader", card_type="Leader")
+leader_lookup, base_lookup = build_lookups(catalog.cards)
+matches = process_match_data(["matches.csv"], leader_lookup, base_lookup)
+```
+
+Importing the analysis script does not create a Tk window; its GUI starts only when `main()` is run. `python -m unittest discover -s tests -v` runs the automated tests, including workbook conversion and full/meta plot generation. The source distribution provides only the full analysis workflow; the prebuilt `dist/` executable is not rebuilt as part of source changes.
 
 ## Legal Disclaimer
 
