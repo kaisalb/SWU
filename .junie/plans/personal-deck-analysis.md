@@ -226,3 +226,18 @@ Make HRI data acquisition understandable and accessible independently of snapsho
 - Reuse bounded validated downloads and transactional imports; do not contact the network at startup or imply Karabast game counts match HRI match counts.
 - Add GUI coverage for refresh, manual imports, errors, duplicate/concurrency handling, browser link, and comparison guards; update `README.md`.
 - Run focused GUI/HRI tests, the full suite, and compilation.
+
+### ✓ Step 24: Show overall deck statistics and maximize startup
+Show overall deck performance in the highlighted Deck Snapshot area and open SWULab maximized by default.
+- Add a compact overall/filtered results table beside the existing explanations, using existing analysis calculations.
+- Keep breakdowns, warnings, exports and live chart filtering unchanged; handle empty results and stale states clearly.
+- Prefer a maximized normal window with a screen-sized geometry fallback where native maximization is unsupported.
+- Add real-Tk regression tests for selected, filtered, empty, combined and reset states, plus maximization behavior.
+- Update `README.md`; run focused GUI tests, the full unittest suite and compilation.
+
+### ✓ Step 25: Improve HRI comparisons and attribution
+Compare the currently selected deck snapshot with clearly attributed HRI tournament data and remove redundant front-page notices.
+- Support compatible game-level or match-level comparisons using HRI's corresponding counts; show overall reference and exact matchup comparisons without combining personal and HRI results.
+- Associate comparisons with a successfully loaded current deck list, offering explicit HRI-backed leader/base choices only when identity is unavailable or ambiguous.
+- Show Holocron Rating Index source and CC BY 4.0 attribution in the library, comparison results, and exports; remove the front-page offline/network notices.
+- Add service, GUI, and export tests for units, identity, zero/missing data, stale results, attribution, and errors; update `README.md` and run focused tests, the full suite, and compilation.

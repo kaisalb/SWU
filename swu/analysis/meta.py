@@ -128,6 +128,7 @@ class HRIImportResult:
 
 @dataclass(frozen=True)
 class MatchupComparison:
+    outcome_unit: str
     opponent_leader: str
     opponent_base: str
     personal_wins: int
@@ -139,10 +140,28 @@ class MatchupComparison:
     hri_losses: int
     hri_draws: int
     hri_decided: int
-    hri_total_matches: int
+    hri_total: int
     hri_win_rate: float
     hri_wilson_95: tuple
     hri_confidence_tier: str
+
+
+@dataclass(frozen=True)
+class OverallComparison:
+    outcome_unit: str
+    personal_wins: int
+    personal_losses: int
+    personal_decided: int
+    personal_win_rate: float
+    personal_wilson_95: tuple
+    hri_wins: int
+    hri_losses: int
+    hri_draws: int
+    hri_decided: int
+    hri_total: int
+    hri_win_rate: float
+    hri_wilson_95: tuple
+    matchup_rows: int
 
 
 @dataclass(frozen=True)
@@ -150,6 +169,10 @@ class MetaComparisonResult:
     available: bool
     snapshot_id: int
     benchmark_id: int
+    outcome_unit: str
+    overall: object
+    personal_leader: str
+    personal_base: str
     source_url: str
     meta_id: str
     format: str
@@ -722,6 +745,51 @@ def list_hri_metas(benchmark_id, database_path=None):
         connection.close()
 
 
+def _hri_card_display(row):
+    card_type = (row["card_type"] or "").casefold()
+    name = str(row["name"] or "").strip()
+    normalized = str(row["normalized_name"] or "").strip()
+    if card_type == "leader" and "," in normalized:
+        normalized_name, subtitle = normalized.split(",", 1)
+        if identity_key(normalized_name) == identity_key(name) and subtitle.strip():
+            return f"{name} | {subtitle.strip().title()}"
+    return name
+
+
+def list_hri_card_options(benchmark_id, card_type, database_path=None):
+    """Return searchable, exact HRI card identities as display-name/ID pairs."""
+    card_type = str(card_type or "").strip().casefold()
+    if card_type not in {"leader", "base"}:
+        raise ValueError("HRI card choices are available for leader or base identities")
+    connection = _connect(database_path)
+    try:
+        if connection.execute(
+            "SELECT 1 FROM benchmark_datasets WHERE benchmark_id = ?", (benchmark_id,)
+        ).fetchone() is None:
+            raise KeyError(f"HRI benchmark {benchmark_id} does not exist")
+        rows = connection.execute(
+            """SELECT hri_card_id, name, normalized_name, card_type
+               FROM benchmark_cards WHERE benchmark_id = ? AND lower(card_type) = ?
+               ORDER BY name, normalized_name, hri_card_id""",
+            (benchmark_id, card_type),
+        ).fetchall()
+    finally:
+        connection.close()
+
+    options = []
+    for row in rows:
+        label = _hri_card_display(row)
+        if label:
+            options.append((label, str(row["hri_card_id"])))
+    counts = {}
+    for label, _card_id in options:
+        counts[label] = counts.get(label, 0) + 1
+    return tuple(
+        (f"{label} [HRI {card_id}]" if counts[label] > 1 else label, card_id)
+        for label, card_id in options
+    )
+
+
 def _hri_card_keys(row):
     card_type = (row["card_type"] or "").casefold()
     name = row["name"].strip()
@@ -742,12 +810,17 @@ def _ids_for_identity(cards_by_key, value):
 
 
 def _make_comparison_result(
-    snapshot, dataset, meta_id, format_name, meta, comparisons, reasons, warnings
+    snapshot, dataset, meta_id, format_name, meta, outcome_unit, overall,
+    personal_leader, personal_base, comparisons, reasons, warnings,
 ):
     return MetaComparisonResult(
-        available=bool(comparisons),
+        available=bool(overall or comparisons),
         snapshot_id=snapshot["snapshot_id"],
         benchmark_id=dataset["benchmark_id"],
+        outcome_unit=outcome_unit,
+        overall=overall,
+        personal_leader=personal_leader,
+        personal_base=personal_base,
         source_url=dataset["source_url"],
         meta_id=str(meta_id),
         format=format_name or (meta["format"] if meta else None),
@@ -758,8 +831,9 @@ def _make_comparison_result(
         license=dataset["license"],
         population=dataset["population"],
         personal_population=(
-            f"User-selected Karabast snapshot {snapshot['source_filename']}; "
-            "its event environment and coverage are not established by the CSV"
+            f"User-selected {snapshot['source_name']} snapshot {snapshot['source_filename']}; "
+            f"results are treated as {outcome_unit or 'unknown'}-level by this application, "
+            "and the CSV does not establish event environment or coverage"
         ),
         outcome_definition=dataset["outcome_definition"],
         comparisons=tuple(comparisons),
@@ -776,8 +850,10 @@ def compare_snapshot_to_hri(
     personal_base=None,
     personal_format=None,
     database_path=None,
+    personal_leader_id=None,
+    personal_base_id=None,
 ):
-    """Compare only exact, same-orientation, explicitly compatible matchups."""
+    """Compare snapshot totals and exact opponent matchups with one HRI period."""
     snapshot = get_snapshot(snapshot_id, database_path)
     connection = _connect(database_path)
     try:
@@ -805,71 +881,176 @@ def compare_snapshot_to_hri(
 
     reasons = []
     warnings = [
-        "HRI tournament aggregates and a personal Karabast snapshot are different populations; "
+        f"HRI tournament aggregates and a personal {snapshot['source_name']} snapshot are different populations; "
         "these figures are shown side by side and are never pooled.",
         "95% Wilson intervals are descriptive and assume independent decided results; "
-        "repeated opponents, players, and event clustering can violate that assumption."
+        "repeated opponents, players, and event clustering can violate that assumption.",
+        "The overall HRI reference is a derived weighted aggregate of exact, named-base, non-mirror "
+        "side-A matchup rows; it is not a separately published overall HRI archetype rate.",
     ]
     if snapshot["source_name"] == KARABAST_SOURCE_NAME:
-        reasons.append(
-            f"Karabast CSV counts are game-level results by application assumption. "
-            f"{KARABAST_GAME_UNIT_NOTICE} HRI provides match-level counts, so this comparison is unavailable."
+        outcome_unit = "game"
+        warnings.append(
+            f"Karabast counts are treated as individual game outcomes by application assumption. "
+            f"{KARABAST_GAME_UNIT_NOTICE}"
         )
-    elif snapshot["outcome_unit"] != "match":
+    elif snapshot["outcome_unit"] in {"game", "match"}:
+        outcome_unit = snapshot["outcome_unit"]
+    else:
+        outcome_unit = snapshot["outcome_unit"]
         reasons.append(
-            f"Personal outcome unit is {snapshot['outcome_unit']!r}; HRI comparison requires match-level results."
+            f"Personal outcome unit is {snapshot['outcome_unit']!r}; HRI comparison requires established game- or match-level results."
         )
-    if not personal_leader or not personal_base:
-        reasons.append(
-            "The personal deck's exact leader and base must be supplied; they are not inferred from the deck name or opponent CSV."
-        )
-    if not personal_format:
-        reasons.append("The personal deck format must be supplied explicitly.")
+    if not personal_leader and personal_leader_id is None:
+        reasons.append("Select or load the personal deck's exact HRI leader identity.")
+    if not personal_base and personal_base_id is None:
+        reasons.append("Select or load the personal deck's exact HRI base identity.")
     if meta is None:
         reasons.append(f"HRI meta_id {meta_id!r} is not present in the imported metas.csv reference.")
-    if not cards:
-        reasons.append("HRI archetype_cards.csv was not imported; HRI card IDs cannot be mapped exactly.")
     if not matchup_rows:
         reasons.append(f"The imported HRI dump has no matchup rows for meta_id {meta_id!r}.")
     if reasons:
-        return _make_comparison_result(snapshot, dataset, meta_id, personal_format, meta, (), reasons, warnings)
-    if identity_key(personal_format) != identity_key(meta["format"]):
+        return _make_comparison_result(
+            snapshot, dataset, meta_id, personal_format, meta, outcome_unit, None,
+            personal_leader, personal_base, (), reasons, warnings,
+        )
+    if personal_format and identity_key(personal_format) != identity_key(meta["format"]):
         reasons.append(
             f"Personal format {personal_format!r} does not match HRI format {meta['format']!r}."
         )
     if reasons:
-        return _make_comparison_result(snapshot, dataset, meta_id, personal_format, meta, (), reasons, warnings)
+        return _make_comparison_result(
+            snapshot, dataset, meta_id, personal_format, meta, outcome_unit, None,
+            personal_leader, personal_base, (), reasons, warnings,
+        )
+    if not personal_format:
+        warnings.append(
+            "The personal snapshot does not record a format; the selected HRI period's format is used as the comparison reference."
+        )
 
     cards_by_key = {}
+    cards_by_id = {}
     for card in cards:
+        cards_by_id.setdefault(str(card["hri_card_id"]), []).append(card)
         for key in _hri_card_keys(card):
             cards_by_key.setdefault(key, set()).add(card["hri_card_id"])
-    personal_leader_ids = _ids_for_identity(cards_by_key, personal_leader)
-    personal_base_ids = _ids_for_identity(cards_by_key, normalize_base(personal_base))
+    personal_leader_ids = (
+        {str(personal_leader_id)} if personal_leader_id is not None
+        else _ids_for_identity(cards_by_key, personal_leader)
+    )
+    personal_base_ids = (
+        {str(personal_base_id)} if personal_base_id is not None
+        else _ids_for_identity(cards_by_key, normalize_base(personal_base))
+    )
+    if any(
+        len(cards_by_id.get(card_id, ())) != 1
+        or (cards_by_id[card_id][0]["card_type"] or "").casefold() != card_type
+        for ids, card_type in (
+            (personal_leader_ids, "leader"), (personal_base_ids, "base")
+        )
+        for card_id in ids
+    ):
+        reasons.append("The selected leader or base ID is not a unique HRI card identity of the expected type.")
     if len(personal_leader_ids) != 1:
         reasons.append(
-            "The personal leader does not resolve to exactly one HRI leader card identity."
+            "The personal leader does not resolve to exactly one HRI leader card identity; choose an available HRI leader."
         )
     if len(personal_base_ids) != 1:
         reasons.append(
-            "The personal base does not resolve to exactly one HRI base card identity; generic base categories and HP-collapsed matches are not guessed."
+            "The personal base does not resolve to exactly one HRI base card identity; generic base categories and HP-collapsed matches are not inferred. Choose an available HRI base."
         )
     if reasons:
-        return _make_comparison_result(snapshot, dataset, meta_id, personal_format, meta, (), reasons, warnings)
+        return _make_comparison_result(
+            snapshot, dataset, meta_id, personal_format, meta, outcome_unit, None,
+            personal_leader, personal_base, (), reasons, warnings,
+        )
     personal_leader_id = next(iter(personal_leader_ids))
     personal_base_id = next(iter(personal_base_ids))
+    leader_card = cards_by_id[personal_leader_id][0]
+    base_card = cards_by_id[personal_base_id][0]
+    personal_leader = personal_leader or _hri_card_display(leader_card)
+    personal_base = personal_base or _hri_card_display(base_card)
 
     summary = summarize_snapshot(snapshot_id, database_path=database_path)
-    if not summary.opponent_frequency:
-        reasons.append("The selected personal snapshot has no opponent matchup rows to compare.")
-        return _make_comparison_result(snapshot, dataset, meta_id, personal_format, meta, (), reasons, warnings)
-
-    hri_by_matchup = {}
+    row_groups = {}
     for row in matchup_rows:
         key = (
-            row["leader_a_id"], row["base_a_id"], row["leader_b_id"], row["base_b_id"]
+            row["leader_a_id"], row["base_a_id"], row["base_a_category"] or "",
+            row["leader_b_id"], row["base_b_id"], row["base_b_category"] or "",
         )
-        hri_by_matchup[key] = row
+        row_groups.setdefault(key, []).append(row)
+
+    duplicate_keys = {key for key, values in row_groups.items() if len(values) != 1}
+    if duplicate_keys:
+        warnings.append(
+            f"Skipped {len(duplicate_keys)} HRI matchup identity group(s) with repeated rows; their counts were not added."
+        )
+    unique_rows = [
+        values[0]
+        for key, values in row_groups.items()
+        if key not in duplicate_keys
+        and all(key[index] for index in (0, 1, 3, 4))
+        and not key[2]
+        and not key[5]
+    ]
+    own_rows = [
+        row for row in unique_rows
+        if str(row["leader_a_id"]) == personal_leader_id
+        and str(row["base_a_id"]) == personal_base_id
+        and not (
+            str(row["leader_b_id"]) == personal_leader_id
+            and str(row["base_b_id"]) == personal_base_id
+        )
+    ]
+    category_only_rows = sum(
+        1 for row in matchup_rows
+        if str(row["leader_a_id"] or "") == personal_leader_id
+        and str(row["base_a_id"] or "") == personal_base_id
+        and (not row["base_b_id"] or row["base_b_category"])
+    )
+    if category_only_rows:
+        warnings.append(
+            f"The overall HRI reference excludes {category_only_rows} category-only or unresolved-base row(s) to avoid treating them as exact named-base matchups."
+        )
+    if not own_rows:
+        reasons.append(
+            "No unique HRI opponent rows with exact named bases are available for this deck identity and period."
+        )
+    else:
+        if outcome_unit == "game":
+            hri_wins = sum(row["game_wins"] for row in own_rows)
+            hri_losses = sum(row["game_losses"] for row in own_rows)
+            hri_draws = None
+            hri_total = hri_wins + hri_losses
+        else:
+            hri_wins = sum(row["total_wins"] for row in own_rows)
+            hri_losses = sum(row["total_losses"] for row in own_rows)
+            hri_draws = sum(row["total_draws"] for row in own_rows)
+            hri_total = hri_wins + hri_losses + hri_draws
+        hri_decided = hri_wins + hri_losses
+        overall = OverallComparison(
+            outcome_unit=outcome_unit,
+            personal_wins=summary.wins,
+            personal_losses=summary.losses,
+            personal_decided=summary.outcomes,
+            personal_win_rate=summary.win_rate,
+            personal_wilson_95=summary.wilson_95,
+            hri_wins=hri_wins,
+            hri_losses=hri_losses,
+            hri_draws=hri_draws,
+            hri_decided=hri_decided,
+            hri_total=hri_total,
+            hri_win_rate=hri_wins / hri_decided if hri_decided else None,
+            hri_wilson_95=wilson_interval(hri_wins, hri_losses),
+            matchup_rows=len(own_rows),
+        )
+        if hri_decided == 0:
+            warnings.append("The HRI overall reference has zero decided outcomes; its rate is undefined.")
+
+    hri_by_matchup = {
+        (row["leader_a_id"], row["base_a_id"], row["leader_b_id"], row["base_b_id"]): row
+        for row in unique_rows
+    }
 
     comparisons = []
     unmatched = []
@@ -902,12 +1083,20 @@ def compare_snapshot_to_hri(
                 unmatched.append(f"{personal.label}: no exact HRI matchup row in the selected meta and format")
             continue
 
-        hri_wins = hri["total_wins"]
-        hri_losses = hri["total_losses"]
-        hri_draws = hri["total_draws"]
+        if outcome_unit == "game":
+            hri_wins = hri["game_wins"]
+            hri_losses = hri["game_losses"]
+            hri_draws = None
+            hri_total = hri_wins + hri_losses
+        else:
+            hri_wins = hri["total_wins"]
+            hri_losses = hri["total_losses"]
+            hri_draws = hri["total_draws"]
+            hri_total = hri_wins + hri_losses + hri_draws
         hri_decided = hri_wins + hri_losses
         comparisons.append(
             MatchupComparison(
+                outcome_unit=outcome_unit,
                 opponent_leader=personal.leader,
                 opponent_base=personal.base,
                 personal_wins=personal.wins,
@@ -919,7 +1108,7 @@ def compare_snapshot_to_hri(
                 hri_losses=hri_losses,
                 hri_draws=hri_draws,
                 hri_decided=hri_decided,
-                hri_total_matches=hri_decided + hri_draws,
+                hri_total=hri_total,
                 hri_win_rate=hri_wins / hri_decided if hri_decided else None,
                 hri_wilson_95=wilson_interval(hri_wins, hri_losses),
                 hri_confidence_tier=hri["confidence_tier"],
@@ -931,7 +1120,11 @@ def compare_snapshot_to_hri(
             )
     warnings.extend(unmatched)
     if not comparisons:
-        reasons.append("No exact same-orientation personal-deck-row versus opponent-column matchups were available.")
+        warnings.append(
+            "No exact same-orientation personal-deck-row versus opponent-column comparisons were available."
+        )
     return _make_comparison_result(
-        snapshot, dataset, meta_id, personal_format, meta, comparisons, reasons, warnings
+        snapshot, dataset, meta_id, personal_format or meta["format"], meta, outcome_unit,
+        overall if own_rows else None, personal_leader, personal_base, comparisons,
+        reasons, warnings,
     )

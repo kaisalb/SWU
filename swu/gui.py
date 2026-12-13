@@ -12,19 +12,22 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import webbrowser
 
+from .analysis.common import identity_key
 from .analysis.meta import (
+    HRI_ATTRIBUTION,
     HRI_DATA_URL,
+    HRI_LICENSE,
     compare_snapshot_to_hri,
     download_latest_hri_benchmark,
     import_hri_csv,
     list_hri_benchmarks,
+    list_hri_card_options,
     list_hri_metas,
 )
 from .analysis.imports import parse_karabast_csv
 from .analysis.statistics import summarize_snapshot, summarize_snapshots
 from .analysis.storage import (
     KARABAST_GAME_UNIT_NOTICE,
-    KARABAST_SOURCE_NAME,
     default_analysis_database_path,
     import_karabast,
     list_snapshots,
@@ -122,6 +125,22 @@ def _display_import_date(value):
         return str(value)
 
 
+def maximize_window(window):
+    try:
+        window.state("zoomed")
+        if window.state() == "zoomed":
+            return True
+    except (AttributeError, tk.TclError):
+        pass
+    try:
+        window.geometry(
+            f"{window.winfo_screenwidth()}x{window.winfo_screenheight()}+0+0"
+        )
+    except (AttributeError, tk.TclError):
+        return False
+    return False
+
+
 class SWUAnalysisApp:
     """Tk interface that delegates imports and calculations to dialog-free services."""
 
@@ -172,6 +191,14 @@ class SWUAnalysisApp:
             and all(isinstance(value, str) for value in values)
         } if isinstance(saved_breakdown_filters, dict) else {}
         self._analysis_filter_selections = {}
+        saved_deck_identities = self._gui_preferences.get("deck_identities", {})
+        self._deck_identity_by_snapshot = {
+            str(snapshot_id): dict(identity)
+            for snapshot_id, identity in saved_deck_identities.items()
+            if isinstance(snapshot_id, str) and isinstance(identity, dict)
+        } if isinstance(saved_deck_identities, dict) else {}
+        self._hri_leader_options = {}
+        self._hri_base_options = {}
         self._worker_queue = queue.Queue()
         self._busy = False
         self._active_operations = set()
@@ -179,6 +206,7 @@ class SWUAnalysisApp:
         self._combined_snapshot_ids = None
         self._snapshot_selection_labels = {}
         self._last_summary = None
+        self._last_overall_summary = None
         self._last_comparison = None
         self._snapshots_by_id = {}
         self._benchmarks_by_id = {}
@@ -269,7 +297,7 @@ class SWUAnalysisApp:
         self.brand_name_label.pack(anchor="w")
         ttk.Label(
             brand_text,
-            text="DECK ANALYSIS  •  OFFLINE BY DEFAULT  •  USER-INITIATED ONLINE REQUESTS",
+            text="DECK ANALYSIS",
             style="Subheader.TLabel",
         ).pack(anchor="w", pady=(2, 0))
 
@@ -807,29 +835,58 @@ class SWUAnalysisApp:
             filters, text="Clear filters", command=self.clear_analysis_filters
         ).pack(side="right")
 
-        self.summary_metrics_var = tk.StringVar(
-            value="Game wins —   Game losses —   Decided games —   Win share —   95% Wilson interval —"
-        )
+        overview = ttk.Frame(personal_results_page, style="Panel.TFrame")
+        overview.pack(fill="x", pady=(0, 6))
+        overview.columnconfigure(0, weight=2)
+        overview.columnconfigure(1, weight=3)
+        explanation = ttk.Frame(overview, style="Panel.TFrame")
+        explanation.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        stats_frame = ttk.Frame(overview, style="Panel.TFrame")
+        stats_frame.grid(row=0, column=1, sticky="nsew")
         ttk.Label(
-            personal_results_page, textvariable=self.summary_metrics_var, style="Panel.TLabel",
-            foreground=COLORS["gold"], font=("Segoe UI", 10, "bold"),
+            stats_frame,
+            text="OVERALL AND FILTERED DECK STATS",
+            style="Section.TLabel",
         ).pack(anchor="w", pady=(0, 4))
+        self.deck_stats_tree = ttk.Treeview(
+            stats_frame,
+            columns=("scope", "wins", "losses", "games", "rate", "interval"),
+            show="headings",
+            height=2,
+            selectmode="none",
+        )
+        for column, heading, width in (
+            ("scope", "View", 90),
+            ("wins", "Wins", 62),
+            ("losses", "Losses", 62),
+            ("games", "Games", 70),
+            ("rate", "Win share", 85),
+            ("interval", "95% Wilson", 125),
+        ):
+            self.deck_stats_tree.heading(column, text=heading)
+            self.deck_stats_tree.column(
+                column, width=width, minwidth=width, stretch=column == "interval",
+                anchor="w" if column == "scope" else "center",
+            )
+        self.deck_stats_tree.pack(fill="x", expand=True)
+        self._set_deck_stats(None, None)
+
         self.summary_definition_var = tk.StringVar(value="Opponent frequency is personal to the selected snapshot; it is not overall meta share.")
         ttk.Label(
-            personal_results_page, textvariable=self.summary_definition_var, style="Panel.TLabel",
+            explanation, textvariable=self.summary_definition_var, style="Panel.TLabel",
             wraplength=1000,
         ).pack(anchor="w", pady=(0, 4))
         ttk.Label(
-            personal_results_page,
+            explanation,
             text=(
-                f"{KARABAST_GAME_UNIT_NOTICE} HRI comparison uses match-level counts and is unavailable "
-                "for Karabast snapshots; match wins and draws are not derived from game totals."
+                f"{KARABAST_GAME_UNIT_NOTICE} HRI comparisons use the same outcome unit as the selected snapshot; "
+                "the application does not infer match wins or draws from game totals."
             ),
             style="Panel.TLabel", wraplength=1000,
         ).pack(anchor="w", pady=(0, 4))
         self.summary_warnings_var = tk.StringVar(value="")
         ttk.Label(
-            personal_results_page, textvariable=self.summary_warnings_var, style="Panel.TLabel",
+            explanation, textvariable=self.summary_warnings_var, style="Panel.TLabel",
             foreground=COLORS["gold"], wraplength=1000,
         ).pack(anchor="w", pady=(0, 6))
         breakdown_container, self.breakdown_tree = self._tree(
@@ -854,12 +911,13 @@ class SWUAnalysisApp:
     def _build_snapshot_benchmark_page(self):
         page = self.snapshot_benchmark_page
         page.columnconfigure(0, weight=1)
-        page.rowconfigure(5, weight=1)
+        page.rowconfigure(6, weight=1)
         ttk.Label(
             page,
             text=(
-                "Compare the selected personal snapshot with a saved HRI tournament dataset. "
-                "The HRI Data Library can refresh data separately; comparison still requires compatible match-level results."
+                "Compare the selected snapshot with an HRI tournament period. Overall results use a weighted "
+                "aggregate of exact named-base rows; opponent matchups appear where exact rows exist. "
+                "The current deck list supplies identity only and may not represent the historical snapshot."
             ),
             style="Panel.TLabel",
             wraplength=980,
@@ -873,17 +931,12 @@ class SWUAnalysisApp:
         self.compare_meta_var = tk.StringVar()
         self.personal_leader_var = tk.StringVar()
         self.personal_base_var = tk.StringVar()
-        self.personal_format_var = tk.StringVar()
         ttk.Label(form, text="Selected snapshot", style="Panel.TLabel").grid(
             row=0, column=0, sticky="w", padx=(0, 5)
         )
-        self.compare_snapshot_combo = ttk.Combobox(
-            form, textvariable=self.compare_snapshot_var, state="readonly", width=12
-        )
-        self.compare_snapshot_combo.grid(row=0, column=1, sticky="ew", padx=(0, 12), pady=3)
-        self.compare_snapshot_combo.bind(
-            "<<ComboboxSelected>>", lambda _event: self.select_snapshot(self.compare_snapshot_var.get())
-        )
+        ttk.Label(
+            form, textvariable=self.compare_snapshot_var, style="Section.TLabel"
+        ).grid(row=0, column=1, sticky="w", padx=(0, 12), pady=3)
         ttk.Label(form, text="HRI meta / period", style="Panel.TLabel").grid(
             row=0, column=2, sticky="w", padx=(0, 5)
         )
@@ -891,30 +944,39 @@ class SWUAnalysisApp:
             form, textvariable=self.compare_meta_var, state="readonly", width=43
         )
         self.compare_meta_combo.grid(row=0, column=3, sticky="ew", pady=3)
-        ttk.Label(form, text="Your deck leader (required)", style="Panel.TLabel").grid(
-            row=1, column=0, sticky="w", padx=(0, 5)
+        self.compare_meta_combo.bind(
+            "<<ComboboxSelected>>", lambda _event: self._on_meta_period_selected()
         )
-        ttk.Entry(form, textvariable=self.personal_leader_var).grid(
-            row=1, column=1, sticky="ew", padx=(0, 12), pady=3
-        )
-        ttk.Label(form, text="Your base (required)", style="Panel.TLabel").grid(
-            row=1, column=2, sticky="w", padx=(0, 5)
-        )
-        ttk.Entry(form, textvariable=self.personal_base_var).grid(
-            row=1, column=3, sticky="ew", pady=3
-        )
-        ttk.Label(form, text="Your format (required)", style="Panel.TLabel").grid(
+        self.compare_identity_var = tk.StringVar(value="Select a snapshot to load its deck identity.")
+        ttk.Label(
+            form, textvariable=self.compare_identity_var, style="Panel.TLabel", wraplength=980
+        ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(3, 5))
+        ttk.Label(form, text="HRI leader", style="Panel.TLabel").grid(
             row=2, column=0, sticky="w", padx=(0, 5)
         )
-        ttk.Entry(form, textvariable=self.personal_format_var).grid(
-            row=2, column=1, sticky="ew", padx=(0, 12), pady=3
+        self.compare_leader_combo = ttk.Combobox(
+            form, textvariable=self.personal_leader_var, state="readonly"
+        )
+        self.compare_leader_combo.grid(row=2, column=1, sticky="ew", padx=(0, 12), pady=3)
+        self.compare_leader_combo.bind(
+            "<<ComboboxSelected>>", lambda _event: self._on_hri_identity_selected()
+        )
+        ttk.Label(form, text="HRI base", style="Panel.TLabel").grid(
+            row=2, column=2, sticky="w", padx=(0, 5)
+        )
+        self.compare_base_combo = ttk.Combobox(
+            form, textvariable=self.personal_base_var, state="readonly"
+        )
+        self.compare_base_combo.grid(row=2, column=3, sticky="ew", pady=3)
+        self.compare_base_combo.bind(
+            "<<ComboboxSelected>>", lambda _event: self._on_hri_identity_selected()
         )
         ttk.Label(
             form,
-            text="Use exact leader, base, and format names. They are never inferred; comparison is unavailable when definitions differ.",
+            text="If no current deck list is loaded, choose the exact HRI identities; type to jump to a choice.",
             style="Panel.TLabel",
-            wraplength=620,
-        ).grid(row=2, column=2, columnspan=2, sticky="w", pady=3)
+            wraplength=980,
+        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(2, 0))
 
         actions = ttk.Frame(page, style="Panel.TFrame")
         actions.grid(row=2, column=0, sticky="ew", pady=(0, 5))
@@ -926,7 +988,7 @@ class SWUAnalysisApp:
         )
         self.hri_request_button.pack(side="left")
         self.hri_compare_button = ttk.Button(
-            actions, text="Compare saved benchmark", command=self.compare_hri
+            actions, text="Compare selected snapshot", command=self.compare_hri
         )
         self.hri_compare_button.pack(side="left", padx=(6, 0))
         self.hri_export_button = ttk.Button(
@@ -935,7 +997,7 @@ class SWUAnalysisApp:
         self.hri_export_button.pack(side="right")
 
         self.hri_summary_var = tk.StringVar(
-            value="Select a snapshot and HRI period, then enter its exact leader, base, and format."
+            value="Select an HRI period to compare the currently selected snapshot."
         )
         ttk.Label(
             page, textvariable=self.hri_summary_var, style="Panel.TLabel",
@@ -945,6 +1007,22 @@ class SWUAnalysisApp:
         ttk.Label(
             page, textvariable=self.hri_details_var, style="Panel.TLabel", wraplength=1000,
         ).grid(row=4, column=0, sticky="new", pady=(0, 5))
+        overall_container, self.hri_overall_tree = self._tree(
+            page,
+            (
+                "scope", "personal_wins", "personal_losses", "personal_n", "personal_rate",
+                "personal_ci", "hri_wins", "hri_losses", "hri_n", "hri_rate", "hri_ci",
+                "hri_draws", "hri_total", "hri_rows",
+            ),
+            (
+                "Scope", "Personal wins", "Personal losses", "Personal decided", "Personal win share",
+                "Personal 95% Wilson", "HRI wins", "HRI losses", "HRI decided", "HRI win share",
+                "HRI 95% Wilson", "HRI draws", "HRI total", "Exact HRI rows",
+            ),
+            height=2,
+            horizontal=True,
+        )
+        overall_container.grid(row=5, column=0, sticky="ew", pady=(0, 5))
         comparison_container, self.comparison_tree = self._tree(
             page,
             (
@@ -956,9 +1034,10 @@ class SWUAnalysisApp:
                 "HRI win share", "HRI 95% Wilson", "HRI decided", "HRI draws", "HRI total", "HRI confidence",
             ),
             height=6,
+            horizontal=True,
         )
         self.comparison_tree.column("opponent", width=245)
-        comparison_container.grid(row=5, column=0, sticky="nsew")
+        comparison_container.grid(row=6, column=0, sticky="nsew")
 
     def _build_hri_tab(self):
         tab = self.hri_tab
@@ -969,9 +1048,9 @@ class SWUAnalysisApp:
         self.hri_intro_label = ttk.Label(
             source_frame,
             text=(
-                "HRI (Holocron Rating Index) publishes weekly tournament benchmark files. "
-                "Download the latest set into the local library, "
-                "or import files you downloaded yourself; refresh never compares data automatically."
+                "The Holocron Rating Index (HRI) publishes weekly tournament matchup data. "
+                "Use a saved period to compare your selected deck snapshot; refresh the local library "
+                "or import a weekly file set below."
             ),
             style="Panel.TLabel",
             wraplength=980,
@@ -995,6 +1074,15 @@ class SWUAnalysisApp:
         ttk.Label(
             source_frame,
             text=(
+                f"Source: {HRI_DATA_URL}  •  Weekly dump license: {HRI_LICENSE}  •  "
+                f"Required credit: {HRI_ATTRIBUTION}"
+            ),
+            style="Panel.TLabel",
+            wraplength=980,
+        ).pack(anchor="w", pady=(5, 0))
+        ttk.Label(
+            source_frame,
+            text=(
                 "Pressing Download contacts hri.gg and imports its validated weekly files as a separate benchmark. "
                 "No request is made at startup."
             ),
@@ -1012,11 +1100,14 @@ class SWUAnalysisApp:
         ttk.Button(benchmark_frame, text="Refresh saved benchmarks", command=self.refresh_benchmarks).pack(anchor="e", pady=(0, 4))
         benchmark_container, self.benchmark_tree = self._tree(
             benchmark_frame,
-            ("id", "generation", "period", "format", "rows", "source", "license"),
-            ("ID", "Dataset date", "Period", "Format", "Rows", "Source file", "License"),
+            ("id", "generation", "period", "format", "rows", "source", "license", "attribution"),
+            ("ID", "Dataset date", "Period", "Format", "Rows", "Source file", "License", "Attribution"),
             height=4,
         )
-        self._bind_sorting(self.benchmark_tree, ("id", "generation", "period", "format", "rows", "source", "license"))
+        self._bind_sorting(
+            self.benchmark_tree,
+            ("id", "generation", "period", "format", "rows", "source", "license", "attribution"),
+        )
         benchmark_container.pack(fill="x")
         self.benchmark_tree.bind("<<TreeviewSelect>>", self._on_benchmark_selected)
 
@@ -1390,6 +1481,7 @@ class SWUAnalysisApp:
         preferences["breakdown_column_filters"] = {
             key: list(values) for key, values in self._breakdown_column_filters.items()
         }
+        preferences["deck_identities"] = self._deck_identity_by_snapshot
         temporary_path = self.preferences_path.with_suffix(self.preferences_path.suffix + ".tmp")
         temporary_path.write_text(
             json.dumps(preferences, indent=2),
@@ -1795,7 +1887,6 @@ class SWUAnalysisApp:
                 _display_import_date(snapshot["imported_at"]), snapshot["row_count"],
             )
             self.snapshot_tree.insert("", "end", iid=str(snapshot["snapshot_id"]), values=values)
-        self.compare_snapshot_combo.configure(values=tuple(str(row["snapshot_id"]) for row in snapshots))
         if self._combined_snapshot_ids and all(
             snapshot_id in self._snapshots_by_id for snapshot_id in self._combined_snapshot_ids
         ):
@@ -1804,14 +1895,11 @@ class SWUAnalysisApp:
             self._combined_snapshot_ids = None
             self._update_combined_controls()
             self._selected_snapshot_id = None
-            self._last_summary = None
             self.snapshot_label_var.set("Select a snapshot to see its results.")
-            self.summary_metrics_var.set(
-                "Game wins —   Game losses —   Decided games —   Win share —   95% Wilson interval —"
-            )
-            self.summary_warnings_var.set("")
-            for item in self.breakdown_tree.get_children(""):
-                self.breakdown_tree.delete(item)
+            self.compare_snapshot_var.set("No snapshot selected")
+            self._update_comparison_identity_controls()
+            self._clear_hri_comparison()
+            self._clear_analysis_display()
         else:
             self.select_snapshot(self._selected_snapshot_id)
 
@@ -1831,9 +1919,12 @@ class SWUAnalysisApp:
             self.snapshot_tree.selection_set(item_id)
         if self.snapshot_tree.focus() != item_id:
             self.snapshot_tree.focus(item_id)
-        self.compare_snapshot_var.set(str(snapshot_id))
+        self.compare_snapshot_var.set(f"{snapshot_id}  •  {snapshot['deck_id']}")
+        self._update_comparison_identity_controls()
+        self._clear_hri_comparison()
         self.snapshot_label_var.set(
-            f"Snapshot {snapshot_id} • {snapshot['deck_id']} • {snapshot['source_filename']} • game results"
+            f"Snapshot {snapshot_id} • {snapshot['deck_id']} • {snapshot['source_filename']} • "
+            f"{snapshot['outcome_unit']} results"
         )
         self.deck_var.set(snapshot["deck_id"])
         saved_filters = self._analysis_filter_preferences.get(str(snapshot_id), {})
@@ -1938,6 +2029,11 @@ class SWUAnalysisApp:
 
     def _invalidate_deck_view(self):
         self._deck_request_version += 1
+        if self._selected_snapshot_id is not None:
+            self._deck_identity_by_snapshot.pop(str(self._selected_snapshot_id), None)
+            self._persist_gui_preferences()
+            self._update_comparison_identity_controls()
+            self._clear_hri_comparison()
         if self._deck_window is not None:
             self._clear_deck_selection()
             self._deck_cards = ()
@@ -2068,7 +2164,38 @@ class SWUAnalysisApp:
             f"{unresolved} unresolved or ambiguous. Source: {deck.source or 'local import'}. "
             "This is not a historical snapshot of the deck."
         )
+        identity = self._decklist_hri_identity(deck)
+        if self._selected_snapshot_id is not None and identity:
+            self._deck_identity_by_snapshot[str(self._selected_snapshot_id)] = {
+                **identity,
+                "source": "deck-list",
+                "retrieved_at": deck.retrieved_at or "",
+                "deck_name": deck.name or "",
+                "deck_source": deck.source or "",
+            }
+        elif self._selected_snapshot_id is not None:
+            self._deck_identity_by_snapshot.pop(str(self._selected_snapshot_id), None)
+        self._persist_gui_preferences()
+        self._update_comparison_identity_controls()
+        self._clear_hri_comparison()
         self.status_var.set("Deck list loaded; source cards and personal results remain separate.")
+
+    @staticmethod
+    def _decklist_hri_identity(deck):
+        leaders = [card for card in deck.cards if card.section in {"Leader", "Second leader"}]
+        bases = [card for card in deck.cards if card.section == "Base"]
+        if len(leaders) != 1 or len(bases) != 1:
+            return None
+        leader, base = leaders[0], bases[0]
+        if not leader.name or not base.name:
+            return None
+        if leader.resolution == "Ambiguous" or base.resolution == "Ambiguous":
+            return None
+        leader_name = str(leader.name).strip()
+        subtitle = str(leader.subtitle or "").strip()
+        if subtitle and subtitle != "—":
+            leader_name = f"{leader_name} | {subtitle}"
+        return {"leader": leader_name, "base": str(base.name).strip()}
 
     @staticmethod
     def _deck_row_values(card):
@@ -2321,7 +2448,6 @@ class SWUAnalysisApp:
             self.hri_export_button,
         ):
             widget.configure(state=state)
-        self.compare_snapshot_combo.configure(state="disabled" if combined else "readonly")
         self.single_snapshot_button.configure(state="normal" if combined else "disabled")
         if combined:
             deck_labels = [
@@ -2334,17 +2460,24 @@ class SWUAnalysisApp:
             self.hri_summary_var.set(
                 "Choose one snapshot before comparing with HRI; combined personal results cannot be matched to a single tournament archetype."
             )
+            self.compare_snapshot_var.set("Combined snapshots — select one snapshot to compare")
+            self.compare_identity_var.set("Deck identity is unavailable for a combined snapshot view.")
+            self.compare_leader_combo.grid_remove()
+            self.compare_base_combo.grid_remove()
         elif self._selected_snapshot_id is not None:
             snapshot = self._snapshots_by_id[self._selected_snapshot_id]
-            if snapshot["source_name"] == KARABAST_SOURCE_NAME:
-                self.hri_summary_var.set(
-                    "Karabast counts are game-level by application assumption; HRI provides match-level counts, "
-                    "so comparison and latest-data retrieval are unavailable for this snapshot."
-                )
-            else:
-                self.hri_summary_var.set(
-                    f"Snapshot {self._selected_snapshot_id} selected. Choose an HRI period and enter exact leader, base, and format values to compare."
-                )
+            self.compare_snapshot_var.set(
+                f"{self._selected_snapshot_id}  •  {snapshot['deck_id']}"
+            )
+            self._update_comparison_identity_controls()
+            self.hri_summary_var.set(
+                f"Snapshot {self._selected_snapshot_id} selected. Choose an HRI period to compare."
+            )
+        else:
+            self.compare_snapshot_var.set("No snapshot selected")
+            self.compare_identity_var.set("Select a snapshot to load its deck identity.")
+            self.compare_leader_combo.grid_remove()
+            self.compare_base_combo.grid_remove()
 
     def _on_snapshot_selected(self, _event=None):
         selected = self.snapshot_tree.selection()
@@ -2363,42 +2496,35 @@ class SWUAnalysisApp:
 
     def _update_summary(self):
         if self._selected_snapshot_id is None:
+            self._clear_analysis_display()
             return
         summarizer = summarize_snapshots if self._combined_snapshot_ids else summarize_snapshot
         selection = self._combined_snapshot_ids or self._selected_snapshot_id
         combination_options = {"confirm_disjoint": True} if self._combined_snapshot_ids else {}
+        common_options = {
+            "database_path": self.analysis_database_path,
+            "card_database_path": self.card_database_path,
+            **combination_options,
+        }
         try:
-            result = summarizer(
-                selection,
-                filters=self._active_filters(),
-                database_path=self.analysis_database_path,
-                card_database_path=self.card_database_path,
-                **combination_options,
+            overall_result = summarizer(selection, **common_options)
+            active_filters = self._active_filters()
+            result = (
+                summarizer(selection, filters=active_filters, **common_options)
+                if active_filters else overall_result
             )
         except Exception as error:
+            self._clear_analysis_display()
             self.status_var.set(f"Unable to analyze {self._analysis_view_label()}: {error}")
             return
         self._last_summary = result
-        self.summary_metrics_var.set(
-            f"Rows {result.rows_selected:,}/{result.total_rows:,}   Game wins {result.wins:,}   "
-            f"Game losses {result.losses:,}   Decided games {result.outcomes:,}   "
-            f"Win share {_percentage(result.win_rate)}   95% Wilson {_interval(result.wilson_95)}"
-        )
+        self._last_overall_summary = overall_result
+        self._set_deck_stats(overall_result, result)
         self.summary_definition_var.set(
             f"{result.denominator_definition}  {result.frequency_definition}"
         )
         self.summary_warnings_var.set("\n".join(result.warnings))
-        choices_result = result
-        if result.filters:
-            try:
-                choices_result = summarizer(
-                    selection,
-                    database_path=self.analysis_database_path,
-                    card_database_path=self.card_database_path,
-                    **combination_options,
-                )
-            except Exception as error:
-                self.status_var.set(f"Unable to load filter choices: {error}")
+        choices_result = overall_result
         self._set_filter_choices("leader", [group.label for group in choices_result.by_leader])
         self._set_filter_choices("base", [group.label for group in choices_result.by_base])
         aspects = sorted(
@@ -2416,6 +2542,38 @@ class SWUAnalysisApp:
         )
         self._refresh_chart_filter_labels()
         self._render_breakdown()
+        self._request_chart_preview()
+
+    def _set_deck_stats(self, overall_result, filtered_result):
+        for item in self.deck_stats_tree.get_children(""):
+            self.deck_stats_tree.delete(item)
+        for item_id, label, result in (
+            ("overall", "Overall", overall_result),
+            ("filtered", "Filtered", filtered_result),
+        ):
+            if result is None:
+                values = (label, "—", "—", "—", "—", "—")
+            else:
+                values = (
+                    label,
+                    f"{result.wins:,}",
+                    f"{result.losses:,}",
+                    f"{result.outcomes:,}",
+                    _percentage(result.win_rate),
+                    _interval(result.wilson_95),
+                )
+            self.deck_stats_tree.insert("", "end", iid=item_id, values=values)
+
+    def _clear_analysis_display(self):
+        self._last_summary = None
+        self._last_overall_summary = None
+        self._set_deck_stats(None, None)
+        self.summary_definition_var.set(
+            "Opponent frequency is personal to the selected snapshot; it is not overall meta share."
+        )
+        self.summary_warnings_var.set("")
+        for item in self.breakdown_tree.get_children(""):
+            self.breakdown_tree.delete(item)
         self._request_chart_preview()
 
     def _set_filter_choices(self, field, choices):
@@ -3421,15 +3579,9 @@ class SWUAnalysisApp:
         self._on_hri_imported(result)
         snapshot = self._snapshots_by_id.get(self._selected_snapshot_id)
         if snapshot is None:
-            guidance = "Select a compatible match-level snapshot and period to compare."
-        elif snapshot["source_name"] == KARABAST_SOURCE_NAME:
-            guidance = (
-                f"{KARABAST_GAME_UNIT_NOTICE} HRI provides match-level counts, so this snapshot cannot be compared."
-            )
-        elif snapshot["outcome_unit"] != "match":
-            guidance = "This snapshot's outcome unit is not established as match-level, so it cannot be compared."
+            guidance = "Select a snapshot and HRI period to compare."
         else:
-            guidance = "Select an HRI period in Deck Snapshot to compare when the identities and format match."
+            guidance = "Select an HRI period in Deck Snapshot; the comparison will use matching game or match counts."
         self.status_var.set(
             f"{self.status_var.get()}  •  HRI library refreshed; no comparison was run. "
             f"{guidance}"
@@ -3443,33 +3595,6 @@ class SWUAnalysisApp:
         snapshot = self._snapshots_by_id.get(snapshot_id)
         if snapshot is None:
             self.status_var.set("Select a personal snapshot before requesting an HRI comparison.")
-            return False
-        if snapshot["source_name"] == KARABAST_SOURCE_NAME:
-            self.status_var.set(
-                f"Karabast counts are game-level by application assumption. {KARABAST_GAME_UNIT_NOTICE} "
-                "HRI provides match-level counts, so it cannot be compared "
-                "with this snapshot and no download is needed."
-            )
-            self.summary_pages.select(self.snapshot_benchmark_page)
-            return False
-        if snapshot["outcome_unit"] != "match":
-            self.status_var.set(
-                "HRI comparison requires match-level counts; this source does not establish that unit."
-            )
-            self.summary_pages.select(self.snapshot_benchmark_page)
-            return False
-        missing_identity = [
-            label for label, value in (
-                ("leader", self.personal_leader_var.get()),
-                ("base", self.personal_base_var.get()),
-                ("format", self.personal_format_var.get()),
-            ) if not value.strip()
-        ]
-        if missing_identity:
-            self.status_var.set(
-                f"Enter your deck's exact {', '.join(missing_identity)} value(s) before requesting a comparison."
-            )
-            self.summary_pages.select(self.snapshot_benchmark_page)
             return False
         confirmed = messagebox.askyesno(
             "Download latest HRI benchmark?",
@@ -3509,17 +3634,26 @@ class SWUAnalysisApp:
             self.benchmark_tree.focus(item_id)
             self._on_benchmark_selected()
         meta_options = self.compare_meta_combo.cget("values")
-        selected_meta = next(
-            (
-                display for display in meta_options
-                if self._metas_by_display[display]["format"].casefold()
-                == self.personal_format_var.get().strip().casefold()
-            ),
-            meta_options[0] if meta_options else "",
-        )
+        selected_meta = meta_options[-1] if meta_options else ""
         self.compare_meta_var.set(selected_meta)
         self.summary_pages.select(self.snapshot_benchmark_page)
-        self.compare_hri()
+        if selected_meta:
+            identity = self._deck_identity_by_snapshot.get(str(self._selected_snapshot_id), {})
+            if identity.get("source") == "deck-list" and all(self._comparison_identity_ids):
+                self.compare_hri()
+            elif identity.get("source") == "hri-selection":
+                self.compare_hri()
+            else:
+                self.hri_summary_var.set(
+                    "Latest HRI data is ready. Choose the exact leader and base for this snapshot, then compare."
+                )
+                self.status_var.set(
+                    f"HRI data generation {result.generation} is ready; select the deck's HRI leader and base to compare."
+                )
+        else:
+            self.status_var.set(
+                f"Imported HRI generation {result.generation}; it contains no selectable meta periods."
+            )
 
     def _on_hri_imported(self, result):
         self._set_status_from_import(result, "Imported HRI benchmark")
@@ -3537,6 +3671,7 @@ class SWUAnalysisApp:
         except Exception as error:
             self.status_var.set(f"Unable to read HRI benchmarks: {error}")
             return
+        self._selected_benchmark_id = None
         self._benchmarks_by_id = {row["benchmark_id"]: row for row in benchmarks}
         for item in self.benchmark_tree.get_children(""):
             self.benchmark_tree.delete(item)
@@ -3545,7 +3680,7 @@ class SWUAnalysisApp:
             values = (
                 benchmark["benchmark_id"], benchmark["generation"] or "Unknown",
                 period, benchmark["format"] or "Unknown", benchmark["row_count"],
-                benchmark["source_filename"], benchmark["license"],
+                benchmark["source_filename"], benchmark["license"], benchmark["attribution"],
             )
             self.benchmark_tree.insert("", "end", iid=str(benchmark["benchmark_id"]), values=values)
         if not benchmarks:
@@ -3553,15 +3688,130 @@ class SWUAnalysisApp:
                 "No saved HRI benchmark is available. Personal analysis works without one; optional local-file setup is below."
             )
 
+    def _clear_hri_comparison(self, message=None):
+        self._last_comparison = None
+        if hasattr(self, "hri_summary_var"):
+            self.hri_summary_var.set(
+                message or "Select an HRI period to compare the currently selected snapshot."
+            )
+        if hasattr(self, "hri_details_var"):
+            self.hri_details_var.set("")
+        for tree_name in ("hri_overall_tree", "comparison_tree"):
+            tree = getattr(self, tree_name, None)
+            if tree is not None:
+                tree.delete(*tree.get_children(""))
+
+    @staticmethod
+    def _matching_hri_option(options, identity):
+        key = identity_key(identity)
+        if not key:
+            return None
+        matches = [
+            (label, card_id)
+            for label, card_id in options.items()
+            if identity_key(label.rsplit(" [HRI ", 1)[0]) == key
+        ]
+        return matches[0] if len(matches) == 1 else None
+
+    def _update_comparison_identity_controls(self):
+        if not hasattr(self, "compare_identity_var"):
+            return
+        if self._combined_snapshot_ids:
+            self.compare_identity_var.set("Deck identity is unavailable for a combined snapshot view.")
+            self.compare_leader_combo.grid_remove()
+            self.compare_base_combo.grid_remove()
+            self._comparison_identity_ids = (None, None)
+            return
+        if self._selected_snapshot_id is None:
+            self.compare_identity_var.set("Select a snapshot to load its deck identity.")
+            self.compare_leader_combo.grid_remove()
+            self.compare_base_combo.grid_remove()
+            self._comparison_identity_ids = (None, None)
+            return
+
+        identity = self._deck_identity_by_snapshot.get(str(self._selected_snapshot_id), {})
+        leader_choice = None
+        base_choice = None
+        source = identity.get("source")
+        deck_identity = identity.get("deck_list_identity")
+        if source == "deck-list" and not deck_identity:
+            deck_identity = identity
+        if deck_identity:
+            leader_choice = self._matching_hri_option(
+                self._hri_leader_options, deck_identity.get("leader")
+            )
+            base_choice = self._matching_hri_option(
+                self._hri_base_options, deck_identity.get("base")
+            )
+            if leader_choice and base_choice:
+                retrieved = _display_import_date(deck_identity.get("retrieved_at"))
+                self.personal_leader_var.set(leader_choice[0])
+                self.personal_base_var.set(base_choice[0])
+                self.compare_identity_var.set(
+                    f"Current deck list loaded {retrieved}; leader and base matched to this HRI period. "
+                    "This identity is not a historical snapshot of the deck."
+                )
+                self._comparison_identity_ids = (leader_choice[1], base_choice[1])
+                self.compare_leader_combo.grid_remove()
+                self.compare_base_combo.grid_remove()
+                return
+            if source == "hri-selection":
+                leader_choice = next(
+                    (choice for choice in self._hri_leader_options.items() if choice[1] == identity.get("leader_id")),
+                    None,
+                )
+                base_choice = next(
+                    (choice for choice in self._hri_base_options.items() if choice[1] == identity.get("base_id")),
+                    None,
+                )
+            self.personal_leader_var.set(leader_choice[0] if leader_choice else "")
+            self.personal_base_var.set(base_choice[0] if base_choice else "")
+            self.compare_identity_var.set(
+                "The loaded deck identity is not an exact match in this HRI period; choose the corresponding HRI leader and base."
+            )
+        elif source == "hri-selection":
+            leader_choice = next(
+                (choice for choice in self._hri_leader_options.items() if choice[1] == identity.get("leader_id")),
+                None,
+            )
+            base_choice = next(
+                (choice for choice in self._hri_base_options.items() if choice[1] == identity.get("base_id")),
+                None,
+            )
+            self.personal_leader_var.set(leader_choice[0] if leader_choice else "")
+            self.personal_base_var.set(base_choice[0] if base_choice else "")
+            self.compare_identity_var.set(
+                "Using the saved HRI leader/base selection for this snapshot; update either choice if needed."
+                if leader_choice and base_choice
+                else "Saved HRI identity is not present in this benchmark; choose the exact leader and base below."
+            )
+        else:
+            self.personal_leader_var.set("")
+            self.personal_base_var.set("")
+            self.compare_identity_var.set(
+                "No current deck list is associated with this snapshot. Choose its exact HRI leader and base below."
+            )
+
+        self._comparison_identity_ids = (
+            leader_choice[1] if leader_choice else None,
+            base_choice[1] if base_choice else None,
+        )
+        self.compare_leader_combo.grid()
+        self.compare_base_combo.grid()
+
     def _on_benchmark_selected(self, _event=None):
         selected = self.benchmark_tree.selection()
         if not selected:
             return
         benchmark_id = int(selected[0])
+        same_benchmark = getattr(self, "_selected_benchmark_id", None) == benchmark_id
+        previous_meta = self.compare_meta_var.get()
         try:
             metas = list_hri_metas(benchmark_id, database_path=self.analysis_database_path)
+            leaders = list_hri_card_options(benchmark_id, "leader", self.analysis_database_path)
+            bases = list_hri_card_options(benchmark_id, "base", self.analysis_database_path)
         except Exception as error:
-            self.status_var.set(f"Unable to read HRI periods: {error}")
+            self.status_var.set(f"Unable to read HRI periods or identities: {error}")
             return
         self._metas_by_display = {}
         displays = []
@@ -3572,32 +3822,44 @@ class SWUAnalysisApp:
             self._metas_by_display[display] = meta
             displays.append(display)
         self.compare_meta_combo.configure(values=tuple(displays))
-        self.compare_meta_var.set("")
+        self.compare_meta_var.set(previous_meta if same_benchmark and previous_meta in displays else "")
+        self._selected_benchmark_id = benchmark_id
+        self._hri_leader_options = dict(leaders)
+        self._hri_base_options = dict(bases)
+        self.compare_leader_combo.configure(values=tuple(self._hri_leader_options))
+        self.compare_base_combo.configure(values=tuple(self._hri_base_options))
+        self._update_comparison_identity_controls()
+        if not same_benchmark or not self.compare_meta_var.get():
+            self._clear_hri_comparison()
+
+    def _on_meta_period_selected(self):
+        self._clear_hri_comparison()
+        if self.compare_meta_var.get():
+            meta = self._metas_by_display.get(self.compare_meta_var.get())
+            if meta:
+                self.hri_summary_var.set(
+                    f"Selected HRI {meta['format']} period {meta['started_at'] or 'unknown'} to "
+                    f"{meta['ended_at'] or 'unknown'}; compare the selected snapshot when ready."
+                )
+
+    def _on_hri_identity_selected(self):
+        self._comparison_identity_ids = (
+            self._hri_leader_options.get(self.personal_leader_var.get()),
+            self._hri_base_options.get(self.personal_base_var.get()),
+        )
+        self._clear_hri_comparison("Deck identity changed; compare again to update the results.")
 
     def compare_hri(self):
         if self._combined_snapshot_ids:
             self.status_var.set("Switch to one snapshot before comparing with HRI.")
             return False
-        try:
-            snapshot_id = int(self.compare_snapshot_var.get())
-        except (TypeError, ValueError):
+        snapshot_id = self._selected_snapshot_id
+        if snapshot_id is None:
             self.status_var.set("Select a personal snapshot before comparing.")
             return None
-        snapshot = self._snapshots_by_id.get(snapshot_id)
-        if snapshot is None:
+        if snapshot_id not in self._snapshots_by_id:
             self.status_var.set("The selected personal snapshot is unavailable; refresh the snapshot list.")
             return None
-        if snapshot["source_name"] == KARABAST_SOURCE_NAME:
-            self.status_var.set(
-                f"Karabast counts are game-level by application assumption. {KARABAST_GAME_UNIT_NOTICE} "
-                "HRI provides match-level counts, so this comparison is unavailable."
-            )
-            return False
-        if snapshot["outcome_unit"] != "match":
-            self.status_var.set(
-                "HRI comparison requires match-level results; this source does not establish that unit."
-            )
-            return False
         benchmark_selection = self.benchmark_tree.selection()
         if not benchmark_selection:
             self.status_var.set("Select an imported HRI benchmark before comparing.")
@@ -3606,70 +3868,129 @@ class SWUAnalysisApp:
         if meta is None:
             self.status_var.set("Select an HRI meta and period before comparing.")
             return None
-        missing_identity = [
-            label for label, value in (
-                ("leader", self.personal_leader_var.get()),
-                ("base", self.personal_base_var.get()),
-                ("format", self.personal_format_var.get()),
-            ) if not value.strip()
-        ]
-        if missing_identity:
-            self.status_var.set(
-                f"For comparison, enter your deck's exact {', '.join(missing_identity)} value(s). "
-                "These must match the benchmark's definitions."
-            )
-            return None
-        meta_id = meta["meta_id"] if meta else ""
+
+        saved_identity = self._deck_identity_by_snapshot.get(str(snapshot_id), {})
+        identity_source = saved_identity.get("source")
+        if self._comparison_identity_ids[0] and self._comparison_identity_ids[1]:
+            leader_id, base_id = self._comparison_identity_ids
+            leader_name = self.personal_leader_var.get().strip()
+            base_name = self.personal_base_var.get().strip()
+        else:
+            leader_name = self.personal_leader_var.get().strip()
+            base_name = self.personal_base_var.get().strip()
+            leader_id = self._hri_leader_options.get(leader_name)
+            base_id = self._hri_base_options.get(base_name)
+            if not leader_id or not base_id:
+                self.status_var.set("Choose the deck's exact HRI leader and base identities before comparing.")
+                return None
+            previous_deck_identity = saved_identity.get("deck_list_identity")
+            if identity_source == "deck-list":
+                previous_deck_identity = {
+                    key: value for key, value in saved_identity.items()
+                    if key not in {"source", "leader_id", "base_id"}
+                }
+            saved_identity = {
+                "leader": leader_name,
+                "base": base_name,
+                "leader_id": leader_id,
+                "base_id": base_id,
+                "source": "hri-selection",
+            }
+            if previous_deck_identity:
+                saved_identity["deck_list_identity"] = previous_deck_identity
+            self._deck_identity_by_snapshot[str(snapshot_id)] = saved_identity
+            self._persist_gui_preferences()
+
+        meta_id = meta["meta_id"]
         try:
             result = compare_snapshot_to_hri(
                 snapshot_id,
                 int(benchmark_selection[0]),
                 meta_id,
-                personal_leader=self.personal_leader_var.get().strip() or None,
-                personal_base=self.personal_base_var.get().strip() or None,
-                personal_format=self.personal_format_var.get().strip() or None,
+                personal_leader=leader_name,
+                personal_base=base_name,
                 database_path=self.analysis_database_path,
+                personal_leader_id=leader_id,
+                personal_base_id=base_id,
             )
         except Exception as error:
+            self._clear_hri_comparison("Comparison failed; update the HRI selection and try again.")
             self.status_var.set(f"Unable to compare selected datasets: {error}")
             return None
         self._last_comparison = result
-        state = "COMPARABLE" if result.available else "COMPARISON UNAVAILABLE"
+        state = "COMPARISON AVAILABLE" if result.available else "COMPARISON UNAVAILABLE"
         self.hri_summary_var.set(
-            f"{state}  •  HRI {result.format or 'unknown format'}  •  "
+            f"{state}  •  {result.outcome_unit.title()} outcomes  •  HRI {result.format or 'unknown format'}  •  "
             f"period {result.period_start or 'unknown'} to {result.period_end or 'unknown'}  •  "
             f"data generation {result.generation or 'unknown'}"
         )
         self.hri_details_var.set(
             f"HRI population: {result.population}\n"
             f"Personal population: {result.personal_population}\n"
-            f"License: {result.license}  •  Attribution: {result.attribution}\n"
+            f"Source: {result.source_url}\n"
+            f"License: {result.license}  •  Required Attribution: {result.attribution}\n"
             f"Outcome definitions: {result.outcome_definition}\n"
             + "\n".join(result.unavailable_reasons + result.warnings)
         )
+        self._render_hri_comparison(result)
+        if result.available:
+            self.status_var.set(
+                f"Compared snapshot {result.snapshot_id} with HRI benchmark {result.benchmark_id}; "
+                f"{len(result.comparisons)} exact opponent matchup(s)."
+            )
+        else:
+            self.status_var.set(
+                f"Comparison unavailable for snapshot {result.snapshot_id} and HRI benchmark {result.benchmark_id}; "
+                "see the compatibility and coverage notes above."
+            )
+        return result
+
+    def _render_hri_comparison(self, result):
+        for item in self.hri_overall_tree.get_children(""):
+            self.hri_overall_tree.delete(item)
         for item in self.comparison_tree.get_children(""):
             self.comparison_tree.delete(item)
+        unit = result.outcome_unit.title() if result.outcome_unit in {"game", "match"} else "Outcome"
+        for column, heading in (
+            ("personal_wins", f"Personal {unit.lower()} wins"),
+            ("personal_losses", f"Personal {unit.lower()} losses"),
+            ("personal_n", f"Personal decided {unit.lower()}s"),
+            ("hri_wins", f"HRI {unit.lower()} wins"),
+            ("hri_losses", f"HRI {unit.lower()} losses"),
+            ("hri_n", f"HRI decided {unit.lower()}s"),
+            ("hri_draws", f"HRI {unit.lower()} draws"),
+            ("hri_total", f"HRI total {unit.lower()}s"),
+        ):
+            self.hri_overall_tree.heading(column, text=heading)
+        for column, heading in (
+            ("personal_n", f"Personal decided {unit.lower()}s"),
+            ("hri_n", f"HRI decided {unit.lower()}s"),
+            ("draws", f"HRI {unit.lower()} draws"),
+            ("hri_n_total", f"HRI total {unit.lower()}s"),
+        ):
+            self.comparison_tree.heading(column, text=heading)
+        if result.overall:
+            row = result.overall
+            self.hri_overall_tree.insert(
+                "", "end", values=(
+                    "Deck vs field", row.personal_wins, row.personal_losses, row.personal_decided,
+                    _percentage(row.personal_win_rate), _interval(row.personal_wilson_95),
+                    row.hri_wins, row.hri_losses, row.hri_decided, _percentage(row.hri_win_rate),
+                    _interval(row.hri_wilson_95), "—" if row.hri_draws is None else row.hri_draws,
+                    row.hri_total, row.matchup_rows,
+                ),
+            )
         for row in result.comparisons:
             self.comparison_tree.insert(
                 "", "end", values=(
                     f"{row.opponent_leader} @ {row.opponent_base}",
                     _percentage(row.personal_win_rate), _interval(row.personal_wilson_95),
                     row.personal_decided, _percentage(row.hri_win_rate),
-                    _interval(row.hri_wilson_95), row.hri_decided, row.hri_draws,
-                    row.hri_total_matches, row.hri_confidence_tier,
+                    _interval(row.hri_wilson_95), row.hri_decided,
+                    "—" if row.hri_draws is None else row.hri_draws,
+                    row.hri_total, row.hri_confidence_tier,
                 ),
             )
-        if result.available:
-            self.status_var.set(
-                f"Compared snapshot {result.snapshot_id} with HRI benchmark {result.benchmark_id}; "
-                f"{len(result.comparisons)} same-orientation matchup(s)."
-            )
-        else:
-            self.status_var.set(
-                f"Comparison unavailable for snapshot {result.snapshot_id} and HRI benchmark {result.benchmark_id}; "
-                "see the reported compatibility reasons."
-            )
-        return result
 
     def _export_hri_to(self, output_path):
         if self._last_comparison is None:
@@ -3837,6 +4158,7 @@ class SWUAnalysisApp:
 def main():
     root = tk.Tk()
     SWUAnalysisApp(root)
+    maximize_window(root)
     root.mainloop()
 
 

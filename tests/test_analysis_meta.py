@@ -17,6 +17,7 @@ from swu.analysis.meta import (
     compare_snapshot_to_hri,
     download_latest_hri_benchmark,
     import_hri_csv,
+    list_hri_card_options,
     list_hri_benchmarks,
 )
 from swu.analysis.storage import import_karabast, set_snapshot_outcome_unit
@@ -83,20 +84,27 @@ class HRIAnalysisTests(unittest.TestCase):
             "confidence_tier": "full", "last_aggregated_at": "2026-12-07 07:00:00 UTC",
         }
 
-    def _write_hri_dump(self, matchup_row=None):
-        matchup_row = matchup_row or self._matchup_row()
-        self._write_csv(self.matchup_path, MATCHUP_FIELDS, [matchup_row])
+    def _write_hri_dump(self, matchup_rows=None, meta_rows=None):
+        if matchup_rows is None:
+            matchup_rows = [self._matchup_row()]
+        elif isinstance(matchup_rows, dict):
+            matchup_rows = [matchup_rows]
+        self._write_csv(self.matchup_path, MATCHUP_FIELDS, matchup_rows)
         cards = [
             {"id": "1", "card_uid": "vader", "name": "Darth Vader", "normalized_name": "darth vader, dark lord",
              "card_type": "leader", "base_category": "", "expansion_id": "1"},
             {"id": "2", "card_uid": "luke", "name": "Luke Skywalker", "normalized_name": "luke skywalker, jedi knight",
              "card_type": "leader", "base_category": "", "expansion_id": "1"},
+            {"id": "5", "card_uid": "leia", "name": "Leia Organa", "normalized_name": "leia organa, alliance general",
+             "card_type": "leader", "base_category": "", "expansion_id": "1"},
             {"id": "3", "card_uid": "data-vault", "name": "Data Vault", "normalized_name": "data vault",
              "card_type": "base", "base_category": "Cunning", "expansion_id": "1"},
             {"id": "4", "card_uid": "cunning-base", "name": "Cunning Base", "normalized_name": "cunning base",
              "card_type": "base", "base_category": "Cunning", "expansion_id": "1"},
+            {"id": "6", "card_uid": "command-base", "name": "Command Base", "normalized_name": "command base",
+             "card_type": "base", "base_category": "Command", "expansion_id": "1"},
         ]
-        metas = [{
+        metas = meta_rows or [{
             "id": "11", "slug": "jump-to-lightspeed", "name": "Jump to Lightspeed",
             "display_name": "Jump to Lightspeed", "format": "premier",
             "started_at": "2025-03-14T00:00:00Z", "ended_at": "2025-07-10T00:00:00Z",
@@ -112,9 +120,9 @@ class HRIAnalysisTests(unittest.TestCase):
             "attribution": HRI_ATTRIBUTION,
             "citation": "Holocron Rating Index, meta aggregate dump 2026-12-07, https://hri.gg/data",
             "files": [
-                {"name": "archetype_matchup_pair_stats", "rows": 1, "bytes": self.matchup_path.stat().st_size},
+                {"name": "archetype_matchup_pair_stats", "rows": len(matchup_rows), "bytes": self.matchup_path.stat().st_size},
                 {"name": "archetype_cards", "rows": len(cards), "bytes": self.cards_path.stat().st_size},
-                {"name": "metas", "rows": 1, "bytes": self.metas_path.stat().st_size},
+                {"name": "metas", "rows": len(metas), "bytes": self.metas_path.stat().st_size},
             ],
         }
         self.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -335,10 +343,90 @@ class HRIAnalysisTests(unittest.TestCase):
         self.assertAlmostEqual(comparison.personal_win_rate, 5 / 8)
         self.assertEqual((comparison.hri_wins, comparison.hri_losses, comparison.hri_draws), (11, 7, 2))
         self.assertEqual(comparison.hri_decided, 18)
-        self.assertEqual(comparison.hri_total_matches, 20)
+        self.assertEqual(comparison.hri_total, 20)
         self.assertAlmostEqual(comparison.hri_win_rate, 11 / 18)
+        self.assertEqual(result.outcome_unit, "match")
+        self.assertEqual(result.overall.hri_total, 20)
 
-    def test_comparison_refuses_karabast_games_and_unknown_units_but_supports_other_match_sources(self):
+    def test_karabast_games_compare_with_weighted_hri_game_rows_and_exclude_mirrors(self):
+        second = self._matchup_row()
+        second.update({
+            "id": "25257408", "leader_b_id": "5", "base_b_id": "6",
+            "total_wins": "3", "total_losses": "7", "total_draws": "0",
+            "game_wins": "5", "game_losses": "15",
+        })
+        mirror = self._matchup_row()
+        mirror.update({
+            "id": "25257409", "leader_b_id": "1", "base_b_id": "3",
+            "total_wins": "100", "total_losses": "0", "total_draws": "0",
+            "game_wins": "200", "game_losses": "0",
+        })
+        self._write_hri_dump([self._matchup_row(), second, mirror])
+        benchmark = self._import_hri()
+
+        result = compare_snapshot_to_hri(
+            self.snapshot.snapshot_id, benchmark.benchmark_id, "11",
+            personal_leader="Darth Vader | Dark Lord", personal_base="Data Vault",
+            database_path=self.analysis_path,
+        )
+
+        self.assertTrue(result.available)
+        self.assertEqual(result.outcome_unit, "game")
+        self.assertEqual((result.overall.personal_wins, result.overall.personal_losses), (5, 3))
+        self.assertEqual((result.overall.hri_wins, result.overall.hri_losses), (25, 33))
+        self.assertEqual(result.overall.hri_draws, None)
+        self.assertEqual(result.overall.hri_total, 58)
+        self.assertEqual(result.overall.matchup_rows, 2)
+        self.assertAlmostEqual(result.overall.hri_win_rate, 25 / 58)
+        self.assertEqual(len(result.comparisons), 1)
+        self.assertEqual((result.comparisons[0].hri_wins, result.comparisons[0].hri_losses), (20, 18))
+        self.assertEqual(result.comparisons[0].hri_draws, None)
+        self.assertAlmostEqual(result.comparisons[0].hri_win_rate, 20 / 38)
+        self.assertTrue(any("derived" in warning.casefold() for warning in result.warnings))
+
+    def test_zero_hri_games_are_undefined_and_missing_rows_explain_unavailable(self):
+        zero_row = self._matchup_row()
+        zero_row.update({"game_wins": "0", "game_losses": "0"})
+        self._write_hri_dump(zero_row)
+        zero_benchmark = self._import_hri()
+        zero_result = compare_snapshot_to_hri(
+            self.snapshot.snapshot_id, zero_benchmark.benchmark_id, "11",
+            personal_leader="Darth Vader | Dark Lord", personal_base="Data Vault",
+            database_path=self.analysis_path,
+        )
+        self.assertTrue(zero_result.available)
+        self.assertIsNone(zero_result.overall.hri_win_rate)
+        self.assertIsNone(zero_result.overall.hri_wilson_95)
+        self.assertIsNone(zero_result.comparisons[0].hri_win_rate)
+        self.assertIsNone(zero_result.comparisons[0].hri_wilson_95)
+        self.assertTrue(any("zero decided outcomes" in warning for warning in zero_result.warnings))
+
+        other_period_row = self._matchup_row()
+        other_period_row["meta_id"] = "12"
+        other_period = {
+            "id": "12", "slug": "second-period", "name": "Second Period",
+            "display_name": "Second Period", "format": "premier",
+            "started_at": "2025-07-11T00:00:00Z", "ended_at": "2025-12-01T00:00:00Z",
+        }
+        self._write_hri_dump(other_period_row, [
+            {
+                "id": "11", "slug": "jump-to-lightspeed", "name": "Jump to Lightspeed",
+                "display_name": "Jump to Lightspeed", "format": "premier",
+                "started_at": "2025-03-14T00:00:00Z", "ended_at": "2025-07-10T00:00:00Z",
+            },
+            other_period,
+        ])
+        empty_benchmark = self._import_hri()
+        empty_result = compare_snapshot_to_hri(
+            self.snapshot.snapshot_id, empty_benchmark.benchmark_id, "11",
+            personal_leader="Darth Vader | Dark Lord", personal_base="Data Vault",
+            database_path=self.analysis_path,
+        )
+        self.assertFalse(empty_result.available)
+        self.assertIsNone(empty_result.overall)
+        self.assertTrue(any("no matchup rows" in reason for reason in empty_result.unavailable_reasons))
+
+    def test_comparison_refuses_unknown_units_and_supports_hri_card_choice_lists(self):
         unknown_snapshot = import_karabast(
             self.personal_path,
             "Unknown Unit Deck",
@@ -375,8 +463,8 @@ class HRIAnalysisTests(unittest.TestCase):
             personal_format="premier", database_path=self.analysis_path,
         )
 
-        self.assertFalse(karabast_result.available)
-        self.assertTrue(any("BO1 or BO3" in reason for reason in karabast_result.unavailable_reasons))
+        self.assertTrue(karabast_result.available)
+        self.assertEqual(karabast_result.outcome_unit, "game")
         self.assertFalse(unknown_result.available)
         self.assertTrue(any("outcome unit" in reason for reason in unknown_result.unavailable_reasons))
         self.assertFalse(identity_result.available)
@@ -389,6 +477,11 @@ class HRIAnalysisTests(unittest.TestCase):
         )
         self.assertFalse(format_result.available)
         self.assertTrue(any("does not match HRI format" in reason for reason in format_result.unavailable_reasons))
+
+        leaders = list_hri_card_options(benchmark.benchmark_id, "leader", self.analysis_path)
+        bases = list_hri_card_options(benchmark.benchmark_id, "base", self.analysis_path)
+        self.assertIn(("Darth Vader | Dark Lord", "1"), leaders)
+        self.assertIn(("Data Vault", "3"), bases)
 
     def test_comparison_does_not_reverse_orientation_or_collapse_generic_base(self):
         reverse = self._matchup_row()
@@ -455,10 +548,11 @@ class HRIAnalysisTests(unittest.TestCase):
         self.assertIn("side-by-side", stderr.getvalue())
         with output_path.open("r", encoding="utf-8", newline="") as exported:
             rows = list(csv.DictReader(exported))
+        self.assertEqual(rows[0]["scope"], "overall")
         self.assertEqual(rows[0]["hri_decided"], "18")
         self.assertEqual(rows[0]["hri_draws"], "2")
         self.assertEqual(rows[0]["attribution"], HRI_ATTRIBUTION)
-        self.assertIn("hri.gg/data/2026-12-07", rows[0]["source_url"])
+        self.assertIn("https://hri.gg/data/", rows[0]["source_url"])
 
 
 if __name__ == "__main__":

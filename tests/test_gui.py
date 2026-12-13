@@ -24,6 +24,7 @@ from swu.analysis.meta import (
 )
 from swu.analysis.storage import import_karabast, set_snapshot_outcome_unit
 from swu.database import import_export
+from swu.decklists import DeckCard, Decklist
 import swu.gui as gui
 
 
@@ -32,6 +33,47 @@ class TkImportSafetyTests(unittest.TestCase):
         with patch("tkinter.Tk") as root_constructor:
             importlib.reload(gui)
             root_constructor.assert_not_called()
+
+    def test_main_maximizes_root_and_unsupported_zoom_uses_screen_geometry(self):
+        class FakeWindow:
+            def __init__(self, fail_zoom=False):
+                self.fail_zoom = fail_zoom
+                self.window_state = "normal"
+                self.geometry_value = None
+                self.mainloop_called = False
+
+            def state(self, value=None):
+                if value is not None:
+                    if self.fail_zoom:
+                        raise tk.TclError("zoom state is unsupported")
+                    self.window_state = value
+                return self.window_state
+
+            def winfo_screenwidth(self):
+                return 1920
+
+            def winfo_screenheight(self):
+                return 1080
+
+            def geometry(self, value):
+                self.geometry_value = value
+
+            def mainloop(self):
+                self.mainloop_called = True
+
+        root = FakeWindow()
+        with patch.object(gui.tk, "Tk", return_value=root), patch.object(
+            gui, "SWUAnalysisApp"
+        ), patch.object(gui, "maximize_window", wraps=gui.maximize_window) as maximize:
+            gui.main()
+        maximize.assert_called_once_with(root)
+        self.assertEqual(root.window_state, "zoomed")
+        self.assertIsNone(root.geometry_value)
+        self.assertTrue(root.mainloop_called)
+
+        fallback = FakeWindow(fail_zoom=True)
+        self.assertFalse(gui.maximize_window(fallback))
+        self.assertEqual(fallback.geometry_value, "1920x1080+0+0")
 
 
 class SWUAnalysisGuiTests(unittest.TestCase):
@@ -66,7 +108,11 @@ class SWUAnalysisGuiTests(unittest.TestCase):
             self.root.update()
             time.sleep(0.01)
         self.root.update()
-        self.assertFalse(self.app._busy, "background action did not finish in time")
+        self.assertFalse(
+            self.app._busy,
+            f"background action did not finish in time; active={self.app._active_operations}; "
+            f"status={self.app.status_var.get()}",
+        )
 
     def _write_personal_csv(self, path=None):
         path = path or self.personal_csv
@@ -611,11 +657,10 @@ class SWUAnalysisGuiTests(unittest.TestCase):
         self.assertEqual(len(self.app.snapshot_tree.get_children()), 1)
         self.assertEqual(self.app._last_summary.wins, 5)
         self.assertEqual(self.app._last_summary.losses, 3)
-        self.assertIn("95% Wilson", self.app.summary_metrics_var.get())
+        self.assertIn("95% Wilson", self.app.deck_stats_tree.heading("interval", "text"))
+        self.assertEqual(self.app.deck_stats_tree.item("filtered", "values")[1:4], ("5", "3", "8"))
         self.assertEqual(tuple(self.app.snapshot_tree.cget("columns")),
                          ("id", "deck", "file", "imported", "rows"))
-        self.assertIn("Game wins", self.app.summary_metrics_var.get())
-        self.assertIn("Game losses", self.app.summary_metrics_var.get())
         snapshot_values = self.app.snapshot_tree.item(
             self.app.snapshot_tree.get_children()[0], "values"
         )
@@ -638,6 +683,91 @@ class SWUAnalysisGuiTests(unittest.TestCase):
         self._wait_for_idle()
         self.assertEqual(len(self.app.snapshot_tree.get_children()), 1)
         self.assertIn("exact duplicate", self.app.status_var.get())
+
+    def test_deck_stats_table_tracks_unfiltered_filtered_and_combined_results(self):
+        first_path = self._write_personal_csv(self.directory / "Iteration 1.csv")
+        second_path = self.directory / "Iteration 2.csv"
+        second_path.write_text(
+            "OpponentLeader,OpponentBase,Wins,Losses,WinPercent\n"
+            "Luke Skywalker | Jedi Knight,Cunning Base,1,1,50\n"
+            "Leia Organa | Alliance General,Command Base,4,0,100\n",
+            encoding="utf-8-sig",
+        )
+        first = import_karabast(
+            first_path, "Blue v1", database_path=self.analysis_path,
+            leader_lookup={}, base_lookup={},
+        )
+        second = import_karabast(
+            second_path, "Blue v2", database_path=self.analysis_path,
+            leader_lookup={}, base_lookup={},
+        )
+        self.app.refresh_snapshots()
+        self.assertTrue(self.app.select_snapshot(first.snapshot_id))
+
+        self.assertEqual(
+            self.app.deck_stats_tree.item("overall", "values"),
+            ("Overall", "5", "3", "8", "62.5%", "30.6%–86.3%"),
+        )
+        self.assertEqual(
+            self.app.deck_stats_tree.item("filtered", "values"),
+            ("Filtered", "5", "3", "8", "62.5%", "30.6%–86.3%"),
+        )
+
+        self.app._apply_analysis_filter("leader", ("Luke Skywalker | Jedi Knight",))
+        self.assertEqual(
+            self.app.deck_stats_tree.item("overall", "values")[1:4],
+            ("5", "3", "8"),
+        )
+        self.assertEqual(
+            self.app.deck_stats_tree.item("filtered", "values")[1:4],
+            ("3", "1", "4"),
+        )
+        self.assertTrue(self.app.clear_analysis_filters())
+        self.assertEqual(
+            self.app.deck_stats_tree.item("filtered", "values")[1:4],
+            ("5", "3", "8"),
+        )
+
+        self.app.open_snapshot_combination()
+        selected_snapshot_labels = tuple(self.app._snapshot_selection_labels)
+        with patch("swu.gui.messagebox.askyesno", return_value=True):
+            self.assertTrue(self.app._apply_snapshot_combination(selected_snapshot_labels))
+        self.app._selection_dialog_window.destroy()
+        self.assertEqual(self.app._combined_snapshot_ids, (first.snapshot_id, second.snapshot_id))
+        self.assertEqual(
+            self.app.deck_stats_tree.item("overall", "values")[1:4],
+            ("10", "4", "14"),
+        )
+        self.app._apply_analysis_filter("leader", ("Luke Skywalker | Jedi Knight",))
+        self.assertEqual(
+            self.app.deck_stats_tree.item("filtered", "values")[1:4],
+            ("4", "2", "6"),
+        )
+
+    def test_deck_stats_table_handles_zero_games_and_failed_refresh_without_stale_values(self):
+        zero_games = self.directory / "zero-games.csv"
+        zero_games.write_text(
+            "OpponentLeader,OpponentBase,Wins,Losses,WinPercent\nUnknown,Unknown Base,0,0,0\n",
+            encoding="utf-8-sig",
+        )
+        imported = import_karabast(
+            zero_games, "Empty Results", database_path=self.analysis_path,
+            leader_lookup={}, base_lookup={},
+        )
+        self.app.refresh_snapshots()
+        self.app.select_snapshot(imported.snapshot_id)
+        self.assertEqual(
+            self.app.deck_stats_tree.item("overall", "values"),
+            ("Overall", "0", "0", "0", "—", "—"),
+        )
+
+        with patch.object(gui, "summarize_snapshot", side_effect=RuntimeError("analysis failed")):
+            self.app._update_summary()
+        self.assertIsNone(self.app._last_summary)
+        self.assertEqual(
+            self.app.deck_stats_tree.item("overall", "values"),
+            ("Overall", "—", "—", "—", "—", "—"),
+        )
 
     def test_combined_snapshot_selection_filters_export_and_single_snapshot_return(self):
         first_path = self._write_personal_csv(self.directory / "Iteration 1.csv")
@@ -1233,34 +1363,51 @@ class SWUAnalysisGuiTests(unittest.TestCase):
         self.assertEqual(self.app.compare_meta_var.get(), "")
         meta_options = self.app.compare_meta_combo.cget("values")
         self.assertTrue(meta_options)
-        self.assertFalse(self.app.compare_hri())
-        self.assertIn("game-level", self.app.status_var.get())
         self.app.compare_meta_var.set(meta_options[0])
-        self._make_snapshot_match_source()
-        self.assertIsNone(self.app.compare_hri())
-        self.assertIn("exact leader, base, format", self.app.status_var.get())
-
+        self.assertIn("Darth Vader | Dark Lord", self.app._hri_leader_options)
+        self.assertIn("Data Vault", self.app._hri_base_options)
         self.app.personal_leader_var.set("Darth Vader | Dark Lord")
         self.app.personal_base_var.set("Data Vault")
-        self.app.personal_format_var.set("premier")
         result = self.app.compare_hri()
         self.assertTrue(result.available)
+        self.assertEqual(result.outcome_unit, "game")
+        self.assertIsNotNone(result.overall)
+        self.assertEqual(result.overall.hri_wins, 20)
+        self.assertEqual(result.overall.hri_losses, 18)
+        self.assertIn("game", self.app.hri_overall_tree.heading("hri_wins", "text").casefold())
+        self.assertEqual(len(self.app.hri_overall_tree.get_children()), 1)
         self.assertEqual(len(self.app.comparison_tree.get_children()), 1)
         self.assertIn("Attribution", self.app.hri_details_var.get())
+        self.assertIn("CC BY 4.0", self.app.hri_details_var.get())
+        self.assertIn("https://hri.gg/data", self.app.hri_details_var.get())
         self.assertIn("95% Wilson", self.app.comparison_tree.heading("personal_ci", "text"))
 
         output_path = self.directory / "comparison.csv"
         self.app._export_hri_to(output_path)
-        self.assertIn("attribution", output_path.read_text(encoding="utf-8"))
+        with output_path.open("r", encoding="utf-8", newline="") as exported:
+            rows = list(csv.DictReader(exported))
+        self.assertEqual([row["scope"] for row in rows], ["overall", "matchup"])
+        self.assertEqual(rows[0]["outcome_unit"], "game")
+        self.assertEqual(rows[0]["attribution"], gui.HRI_ATTRIBUTION)
+        self.assertEqual(rows[0]["license"], gui.HRI_LICENSE)
 
-        self.app.personal_format_var.set("eternal")
-        unavailable = self.app.compare_hri()
-        self.assertFalse(unavailable.available)
-        self.assertIn("COMPARISON UNAVAILABLE", self.app.hri_summary_var.get())
-        self.assertIn("does not match", self.app.hri_details_var.get())
+        self._make_snapshot_match_source()
+        match_result = self.app.compare_hri()
+        self.assertTrue(match_result.available)
+        self.assertEqual(match_result.outcome_unit, "match")
+        self.assertEqual(match_result.overall.hri_draws, 1)
+        self.assertIn("match", self.app.comparison_tree.heading("hri_n", "text").casefold())
 
     def test_hri_library_controls_explain_source_and_manual_file_names(self):
         self.assertIn("Holocron Rating Index", self.app.hri_intro_label.cget("text"))
+        self.assertIn("CC BY 4.0", " ".join(
+            child.cget("text") for child in self.app.hri_tab.winfo_children()[0].winfo_children()
+            if isinstance(child, ttk.Label)
+        ))
+        self.assertIn("Required credit", " ".join(
+            child.cget("text") for child in self.app.hri_tab.winfo_children()[0].winfo_children()
+            if isinstance(child, ttk.Label)
+        ))
         self.assertIn("archetype_matchup_pair_stats.csv", self.app.hri_file_instructions_label.cget("text"))
         self.assertIn("archetype_cards.csv", self.app.hri_file_instructions_label.cget("text"))
         self.assertIn("metas.csv", self.app.hri_file_instructions_label.cget("text"))
@@ -1272,6 +1419,48 @@ class SWUAnalysisGuiTests(unittest.TestCase):
         with patch.object(gui.webbrowser, "open", return_value=True) as open_browser:
             self.app.hri_open_data_button.invoke()
         open_browser.assert_called_once_with("https://hri.gg/data")
+
+    def test_hri_uses_loaded_deck_list_identity_without_manual_leader_or_base_entry(self):
+        self.app.personal_file_var.set(str(self._write_personal_csv()))
+        self.app.deck_var.set("Darth Vader Blue")
+        self.assertTrue(self.app.import_snapshot())
+        self._wait_for_idle()
+        snapshot_id = self.app._selected_snapshot_id
+
+        self.assertTrue(self.app.open_deck_window())
+        self.app._show_decklist(Decklist(
+            name="Current Vader Deck",
+            author="Tester",
+            cards=(
+                DeckCard("Leader", "TST_001", 1, name="Darth Vader", subtitle="Dark Lord", resolution="Resolved"),
+                DeckCard("Base", "TST_002", 1, name="Data Vault", resolution="Resolved"),
+            ),
+            source="https://swudb.com/deck/example",
+            retrieved_at="2026-12-13T14:00:00+00:00",
+        ))
+        self.assertEqual(self.app._deck_identity_by_snapshot[str(snapshot_id)]["leader"], "Darth Vader | Dark Lord")
+        self.assertEqual(self.app._deck_identity_by_snapshot[str(snapshot_id)]["base"], "Data Vault")
+
+        matchup_path, cards_path, metas_path = self._write_hri_fixture()
+        benchmark = import_hri_csv(
+            matchup_path,
+            cards_path=cards_path,
+            metas_path=metas_path,
+            database_path=self.analysis_path,
+        )
+        item_id = str(benchmark.benchmark_id)
+        self.app._on_hri_imported(benchmark)
+        self.app.benchmark_tree.selection_set(item_id)
+        self.app._on_benchmark_selected()
+        self.app.compare_meta_var.set(self.app.compare_meta_combo.cget("values")[0])
+        self.app._update_comparison_identity_controls()
+
+        self.assertIn("Current deck list", self.app.compare_identity_var.get())
+        self.assertEqual(self.app.compare_leader_combo.winfo_manager(), "")
+        self.assertEqual(self.app.compare_base_combo.winfo_manager(), "")
+        self.assertEqual(self.app.personal_leader_var.get(), "Darth Vader | Dark Lord")
+        self.assertEqual(self.app.personal_base_var.get(), "Data Vault")
+        self.assertTrue(self.app.compare_hri().available)
 
     def test_hri_library_download_works_without_snapshot_and_does_not_compare(self):
         matchup_path, cards_path, metas_path = self._write_hri_fixture()
@@ -1331,10 +1520,11 @@ class SWUAnalysisGuiTests(unittest.TestCase):
         confirmation.assert_not_called()
         compare.assert_not_called()
         self.assertEqual(self.app._selected_snapshot_id, selected_snapshot)
-        self.assertIn("individual game outcomes", self.app.status_var.get())
         self.assertIn("exact duplicate", self.app.status_var.get())
+        self.assertIn("matching game or match counts", self.app.status_var.get())
 
     def test_hri_library_download_reports_failures_and_blocks_concurrent_imports(self):
+        self._wait_for_idle()
         matchup_path, cards_path, metas_path = self._write_hri_fixture()
         benchmark = import_hri_csv(
             matchup_path,
@@ -1345,11 +1535,19 @@ class SWUAnalysisGuiTests(unittest.TestCase):
         self.app.refresh_benchmarks()
         previous_rows = self.app.benchmark_tree.get_children()
 
-        self.app._active_operations.add("analysis")
+        started = threading.Event()
+        release = threading.Event()
+        self.assertTrue(self.app._start_background(
+            "Waiting for a test operation…",
+            lambda: (started.set(), release.wait(2)),
+            lambda _result: None,
+        ))
+        self.assertTrue(started.wait(1))
         with patch.object(gui, "download_latest_hri_benchmark") as download:
             self.assertFalse(self.app.refresh_hri_library())
             download.assert_not_called()
-        self.app._active_operations.remove("analysis")
+        release.set()
+        self._wait_for_idle()
 
         with patch.object(
             gui, "download_latest_hri_benchmark", side_effect=RuntimeError("network unavailable")
@@ -1362,24 +1560,12 @@ class SWUAnalysisGuiTests(unittest.TestCase):
         self.assertEqual(self.app.benchmark_tree.get_children(), previous_rows)
         self.assertEqual(previous_rows, (str(benchmark.benchmark_id),))
 
-    def test_latest_hri_poll_is_confirmed_and_compares_in_selected_snapshot_page(self):
+    def test_latest_hri_poll_is_confirmed_and_offers_hri_identity_choices(self):
         personal_path = self._write_personal_csv()
         self.app.personal_file_var.set(str(personal_path))
         self.app.deck_var.set("Darth Vader Blue")
         self.assertTrue(self.app.import_snapshot())
         self._wait_for_idle()
-        with patch.object(gui.messagebox, "askyesno") as confirmation, patch.object(
-            gui, "download_latest_hri_benchmark"
-        ) as download:
-            self.assertFalse(self.app.poll_hri_for_selected_snapshot())
-            confirmation.assert_not_called()
-            download.assert_not_called()
-        self.assertIn("game-level", self.app.status_var.get())
-        self._make_snapshot_match_source()
-        self.app.personal_leader_var.set("Darth Vader | Dark Lord")
-        self.app.personal_base_var.set("Data Vault")
-        self.app.personal_format_var.set("premier")
-
         matchup_path, cards_path, metas_path = self._write_hri_fixture()
         benchmark = import_hri_csv(
             matchup_path,
@@ -1388,10 +1574,11 @@ class SWUAnalysisGuiTests(unittest.TestCase):
             database_path=self.analysis_path,
         )
 
-        with patch.object(gui.messagebox, "askyesno", return_value=False), patch.object(
+        with patch.object(gui.messagebox, "askyesno", return_value=False) as confirmation, patch.object(
             gui, "download_latest_hri_benchmark"
         ) as download:
             self.assertFalse(self.app.poll_hri_for_selected_snapshot())
+            confirmation.assert_called_once()
             download.assert_not_called()
         self.assertIn("no network request", self.app.status_var.get())
 
@@ -1405,7 +1592,12 @@ class SWUAnalysisGuiTests(unittest.TestCase):
         self.assertEqual(
             self.app.summary_pages.select(), str(self.app.snapshot_benchmark_page)
         )
-        self.assertIn("COMPARABLE", self.app.hri_summary_var.get())
+        self.assertIn("Latest HRI data is ready", self.app.hri_summary_var.get())
+        self.app.personal_leader_var.set("Darth Vader | Dark Lord")
+        self.app.personal_base_var.set("Data Vault")
+        result = self.app.compare_hri()
+        self.assertTrue(result.available)
+        self.assertIn("COMPARISON AVAILABLE", self.app.hri_summary_var.get())
         self.assertEqual(len(self.app.comparison_tree.get_children()), 1)
 
     def test_latest_hri_poll_is_blocked_while_analysis_write_is_active(self):
@@ -1416,7 +1608,6 @@ class SWUAnalysisGuiTests(unittest.TestCase):
         self._make_snapshot_match_source()
         self.app.personal_leader_var.set("Darth Vader | Dark Lord")
         self.app.personal_base_var.set("Data Vault")
-        self.app.personal_format_var.set("premier")
 
         self.app._active_operations.add("analysis")
         with patch.object(gui.messagebox, "askyesno", return_value=True), patch.object(

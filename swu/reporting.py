@@ -17,13 +17,14 @@ ANALYSIS_CSV_FIELDS = (
     "frequency_definition",
 )
 HRI_COMPARISON_CSV_FIELDS = (
-    "available", "snapshot_id", "benchmark_id", "source_url", "meta_id", "format", "period_start",
-    "period_end", "generation", "attribution", "license", "population", "personal_population",
+    "scope", "available", "snapshot_id", "benchmark_id", "personal_leader", "personal_base",
+    "outcome_unit", "source_url", "meta_id", "format", "period_start", "period_end", "generation",
+    "attribution", "license", "population", "personal_population",
     "opponent_leader", "opponent_base", "personal_wins", "personal_losses", "personal_decided",
     "personal_win_rate", "personal_wilson_95_low", "personal_wilson_95_high", "hri_wins",
-    "hri_losses", "hri_draws", "hri_decided", "hri_total_matches", "hri_win_rate",
-    "hri_wilson_95_low", "hri_wilson_95_high", "hri_confidence_tier", "outcome_definition",
-    "unavailable_reasons", "warnings",
+    "hri_losses", "hri_draws", "hri_decided", "hri_total", "hri_win_rate",
+    "hri_wilson_95_low", "hri_wilson_95_high", "hri_confidence_tier", "hri_matchup_rows",
+    "outcome_definition", "unavailable_reasons", "warnings",
 )
 _PLOT_LOCK = threading.Lock()
 
@@ -285,11 +286,14 @@ def export_analysis_csv(result, output_path, table="opponent-frequency"):
 
 
 def export_hri_comparison_csv(result, output_path):
-    """Export HRI and personal statistics side by side, never as a merged rate."""
+    """Export overall and exact matchup comparisons with separate provenance."""
     metadata = {
         "available": result.available,
         "snapshot_id": result.snapshot_id,
         "benchmark_id": result.benchmark_id,
+        "personal_leader": result.personal_leader,
+        "personal_base": result.personal_base,
+        "outcome_unit": result.outcome_unit,
         "source_url": result.source_url,
         "meta_id": result.meta_id,
         "format": result.format,
@@ -305,6 +309,17 @@ def export_hri_comparison_csv(result, output_path):
         "warnings": json.dumps(result.warnings, ensure_ascii=False),
     }
     rows = []
+    if result.overall is not None:
+        values = asdict(result.overall)
+        personal_interval = values.pop("personal_wilson_95")
+        hri_interval = values.pop("hri_wilson_95")
+        matchup_rows = values.pop("matchup_rows")
+        values["personal_wilson_95_low"] = personal_interval[0] if personal_interval else None
+        values["personal_wilson_95_high"] = personal_interval[1] if personal_interval else None
+        values["hri_wilson_95_low"] = hri_interval[0] if hri_interval else None
+        values["hri_wilson_95_high"] = hri_interval[1] if hri_interval else None
+        values["hri_matchup_rows"] = matchup_rows
+        rows.append({**metadata, "scope": "overall", **values})
     for comparison in result.comparisons:
         values = asdict(comparison)
         personal_interval = values.pop("personal_wilson_95")
@@ -313,9 +328,9 @@ def export_hri_comparison_csv(result, output_path):
         values["personal_wilson_95_high"] = personal_interval[1] if personal_interval else None
         values["hri_wilson_95_low"] = hri_interval[0] if hri_interval else None
         values["hri_wilson_95_high"] = hri_interval[1] if hri_interval else None
-        rows.append({**metadata, **values})
+        rows.append({**metadata, "scope": "matchup", **values})
     if not rows:
-        rows.append(metadata)
+        rows.append({**metadata, "scope": "unavailable"})
 
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
